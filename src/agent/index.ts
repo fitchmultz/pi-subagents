@@ -308,7 +308,7 @@ class AgentRuntime {
       return this.queueAttachment(binding).then(() => this.scheduleWarmup(mode));
     }
     // Mirror AgyAgentOwner.resumeIfPresent(): defer base creation, SQLite ownership lock,
-    // fs.watch, and CompletionCoordinator for fresh sessions with no existing subagent state.
+    // directory watches, and CompletionCoordinator for fresh sessions with no existing subagent state.
     if (!fs.existsSync(binding.base)) {
       const epoch = this.releaseEpoch;
       this.completion?.close();

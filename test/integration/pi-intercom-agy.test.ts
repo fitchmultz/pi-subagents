@@ -6,6 +6,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path from "node:path";
+import { text as readSocketText } from "node:stream/consumers";
 import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
@@ -601,6 +602,20 @@ nodeTest(
     isolatedAgent(t, "agy-agent-");
     const sharedLsPid = process.pid + 100_000;
     const socketPath = agyControlSocketPath(sharedLsPid);
+    const roundTrip = async () => {
+      const socket = net.createConnection({ path: socketPath, signal: t.signal });
+      try {
+        const closed = once(socket, "close");
+        const reply = readSocketText(socket);
+        socket.write('{"type":"hook","payload":{"hookEventName":"PreToolUse"}}\n');
+        // Prove the listener handled the request and join EOF/close before retiring it.
+        const [body, closeArgs] = await Promise.all([reply, closed]);
+        assert.deepEqual(closeArgs, [false]);
+        return json(body);
+      } finally {
+        socket.destroy();
+      }
+    };
     const hubA = new AgyBridgeHub(sharedLsPid);
     const hubB = new AgyBridgeHub(sharedLsPid);
     deferCleanup(t, async () => {
@@ -625,12 +640,7 @@ nodeTest(
     assert.equal(hubB.controlSocketPath, null);
 
     assert.equal(existsSync(socketPath), true);
-    const probeA = net.createConnection(socketPath);
-    deferCleanup(t, () => {
-      probeA.destroy();
-    });
-    await once(probeA, "connect");
-    probeA.end();
+    assert.deepEqual(await roundTrip(), { decision: "allow" });
 
     await hubA.close();
     assert.ok(probe.mock.calls.some(({ arguments: [file] }) => file === directory));
@@ -638,28 +648,12 @@ nodeTest(
     t.mock.timers.runAll();
     t.mock.timers.reset();
     await waitFor(() => (hubB.controlSocketPath === socketPath ? true : undefined));
-    const reply = await new Promise<string>((resolve, reject) => {
-      const client = net.createConnection(socketPath);
-      client.setEncoding("utf8");
-      let buf = "";
-      client.once("error", reject);
-      client.once("connect", () => {
-        client.write(
-          `${JSON.stringify({ type: "hook", payload: { hookEventName: "PreToolUse" } })}\n`,
-        );
-      });
-      client.on("data", (chunk: string) => {
-        buf += chunk;
-        if (buf.includes("\n")) {
-          client.end();
-          resolve(buf.trim());
-        }
-      });
-    });
-    assert.deepEqual(json(reply), { decision: "allow" });
+    assert.deepEqual(await roundTrip(), { decision: "allow" });
 
     // If a successor binds a fresh inode after an external replace, Hub B's close must not remove it.
-    const successor = net.createServer();
+    const successor = net.createServer((socket) => {
+      socket.once("data", () => socket.end('{"successor":true}\n'));
+    });
     deferCleanup(
       t,
       () =>
@@ -675,12 +669,7 @@ nodeTest(
 
     await hubB.close();
     assert.equal(existsSync(socketPath), true);
-    const probeSuccessor = net.createConnection(socketPath);
-    deferCleanup(t, () => {
-      probeSuccessor.destroy();
-    });
-    await once(probeSuccessor, "connect");
-    probeSuccessor.end();
+    assert.deepEqual(await roundTrip(), { successor: true });
   },
 );
 

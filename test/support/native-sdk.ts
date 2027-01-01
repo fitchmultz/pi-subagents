@@ -5,7 +5,9 @@ import { assertRecord, readJson } from "./assertions.ts";
 
 /** A static SDK import must execute the graph selected by the qualification owner. */
 export function nativeSdkRoot(requested?: string): string {
-  const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
+  // Resolve the actual import first: findPackageJSON alone bypasses host loader hooks.
+  const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const manifest = findPackageJSON(entry, import.meta.url);
   if (manifest === undefined) {
     throw new Error("The test's installed Pi SDK package could not be resolved.");
   }

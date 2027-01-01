@@ -1,3 +1,4 @@
+import { watchArmed } from "../single-agent-watch-hints.mjs";
 import {
   contentText,
   isAssistantEntry,
@@ -162,7 +163,6 @@ export async function usage(fixture) {
     journalReads,
     manager,
     notices,
-    publishedRecords,
     requestFor,
     resultEntries,
     root,
@@ -191,7 +191,8 @@ export async function usage(fixture) {
     assert.equal(entries.filter(isAssistantEntry).length, 1);
     assert.equal(entries.filter(isToolResultEntry).length, 0);
     assert.ok(
-      publishedRecords("lost-hint-watches.jsonl").includes(requestFor("USAGE_LITERAL").pid),
+      watchArmed(root, requestFor("USAGE_LITERAL").pid, path.dirname(childFile), childFile),
+      "the child actually armed the muted watch for its native journal",
     );
     const liveTelemetry = { turns: 1, compactions: 0, costUsd: 0.25 };
     const liveList = await call("agent_runs", { action: "list" }, "usage-live-list");

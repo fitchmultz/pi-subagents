@@ -1,3 +1,4 @@
+import { watchArmed } from "../single-agent-watch-hints.mjs";
 import { until } from "./process-observation.mjs";
 import { AdmissionSchema, ExitSchema, readActorIdentity, readValidated } from "./records.mjs";
 import assert from "node:assert/strict";
@@ -187,6 +188,9 @@ export async function commandPolling(fixture) {
     assert.equal(after.size, stat.size);
     assert.equal(after.mtimeNs, stat.mtimeNs, "cached nanosecond mtime is exactly restored");
     assert.notEqual(after.ctimeNs, stat.ctimeNs, "ctime alone invalidates this edit");
+    // An in-place edit does not change directory membership. Publish a real command to
+    // exercise ctime validation on the next scan without relying on platform-specific hints.
+    enqueue(base, launch, { action: "steer", prompt: "PROBE" });
   });
   await mutate(() => write(changed, { ...original, prompt: "short" }));
   await mutate(() => write(changed, { ...original, prompt: "long".repeat(4096) }));
@@ -270,23 +274,45 @@ export async function commandPolling(fixture) {
 
 /** @param {Fixture} fixture */
 export async function droppedHints(fixture) {
-  const { call, lostHints, requests, root, runDetails, settled } = fixture;
+  const { call, requestFor, requests, root, runDetails, runDir, settled } = fixture;
+  const prompt = "HOLD:dropped";
+  const launched = await call(
+    "delegate",
+    { prompt, model: "single-agent-fixture/literal-model" },
+    "dropped-launch",
+  );
+  const id = runDetails(launched).id;
+  const directory = runDir(id);
+  const inbox = path.join(directory, "commands");
+  await until(() => requests().some((request) => request.prompt === prompt), "child holds result");
+  const pid = requestFor(prompt).pid;
+  const resultFile = path.join(directory, "result.json");
+  await until(
+    () => watchArmed(root, process.pid, directory, resultFile) && watchArmed(root, pid, inbox),
+    "the muted parent result and resident actor inbox watches are actually armed",
+  );
+  assert.equal(fs.existsSync(resultFile), false);
+  // Canonical completion is observed passively, without an inventory or inspect call.
+  fs.writeFileSync(path.join(root, "release-dropped"), "");
   const first = await settled(
-    await call(
-      "delegate",
-      { prompt: "DROPPED_HINT_LITERAL", model: "single-agent-fixture/literal-model" },
-      "dropped-launch",
-    ),
+    launched,
     "a completion whose change notification was lost still reaches the idle parent",
   );
-  assert.equal(runDetails(first).output?.text ?? "", "CHILD_LITERAL_RESULT:DROPPED_HINT_LITERAL");
+  assert.equal(runDetails(first).output?.text ?? "", `CHILD_LITERAL_RESULT:${prompt}`);
+  const continued = await call(
+    "agent_runs",
+    { action: "continue", id, prompt: "DROPPED_CONTINUE_LITERAL" },
+    "dropped-continue",
+  );
   const next = await settled(
-    await call(
-      "agent_runs",
-      { action: "continue", id: runDetails(first).id, prompt: "DROPPED_CONTINUE_LITERAL" },
-      "dropped-continue",
-    ),
+    continued,
     "the live actor admits a command whose change notification was lost",
+  );
+  const continuedId = runDetails(continued).id;
+  assert.equal(
+    readValidated(AdmissionSchema, path.join(directory, "admissions", `${continuedId}.json`)).state,
+    "accepted",
+    "the muted inbox admitted the real continuation",
   );
   assert.equal(
     runDetails(next).output?.text ?? "",
@@ -294,12 +320,7 @@ export async function droppedHints(fixture) {
   );
   assert.deepEqual(
     requests().map((request) => request.prompt),
-    ["DROPPED_HINT_LITERAL", "DROPPED_CONTINUE_LITERAL"],
+    [prompt, "DROPPED_CONTINUE_LITERAL"],
   );
   assert.equal(new Set(requests().map((request) => request.pid)).size, 1, "same live actor");
-  assert.ok(lostHints.watches > 0, "the parent actually armed watches that lost hints");
-  assert.ok(
-    fs.readFileSync(path.join(root, "lost-hint-watches.jsonl"), "utf8").length > 0,
-    "the actor actually armed a watch that lost hints",
-  );
 }
