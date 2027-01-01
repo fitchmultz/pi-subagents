@@ -339,7 +339,7 @@ function renderExpandedChildren(
   const foldedLine =
     foldedCount > 0
       ? [
-          `… ${foldedCount} idle child${foldedCount === 1 ? "" : "ren"} unseen >10m folded (still addressable by ID/name; pass \`to\` to show)`,
+          `… ${foldedCount} idle child${foldedCount === 1 ? "" : "ren"} unseen >10m folded (${view.partial ? "use exact IDs" : "still addressable by ID/name"}; pass \`to\` to show)`,
         ]
       : [];
   return [heading, ...view.render(byProjectGroupThenName(active)), ...foldedLine];
