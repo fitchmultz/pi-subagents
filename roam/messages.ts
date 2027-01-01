@@ -14,6 +14,7 @@ const states = new Map([
   ["queued", { en: "Instructions queued", de: "Anweisungen in der Warteschlange" }],
   ["messageQueued", { en: "Message queued", de: "Nachricht in der Warteschlange" }],
   ["read", { en: "Reply read", de: "Antwort gelesen" }],
+  ["skipped", { en: "Skipped", de: "Übersprungen" }],
   ["sent", { en: "Message sent", de: "Nachricht gesendet" }],
   ["uncertain", { en: "Delivery uncertain", de: "Zustellung ungewiss" }],
   ["partial", { en: "Partial success", de: "Teilweise erfolgreich" }],

@@ -35,6 +35,9 @@ const DELEGATE_REQUIRED_KEYS: ReadonlySet<string> = new Set(["prompt"]);
 const DELEGATE_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
 const AGENT_RUNS_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
 const AGENT_RUNS_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
+// Matches intercomFirstReplyHelp in src/agent/tool-help.ts once integrated.
+const INTERCOM_FIRST_REPLY_HELP =
+  'With action:"last" and a target array, return on the first page with reply text and mark unfinished reads as skipped. Omit or set false to read every target.';
 
 export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   action: stringEnum(["list", "send", "status", "last", "claim"] as const),
@@ -46,6 +49,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit children" })),
   firstMatch: opt(bool({ description: intercomFirstMatchHelp })),
+  firstReply: opt(bool({ description: INTERCOM_FIRST_REPLY_HELP })),
   to: opt(
     union([str({ minLength: 1 }), arr(str({ minLength: 1 }), { minItems: 1 })], {
       description: "send/last: target or targets; list: a single filter",
@@ -232,34 +236,45 @@ function validateWith<T>(
   return { ok: true, value: validated.value };
 }
 
+function parseIntercomCall(raw: unknown): ParsedExternalToolCall {
+  const checked = validateWith(
+    "intercom",
+    intercomValidator,
+    stripNullOptionals(raw, INTERCOM_REQUIRED_KEYS),
+  );
+  if (!checked.ok) {
+    return { ok: false, kind: "invalid", message: checked.message };
+  }
+  const { exact, firstReply, ...rest } = checked.value;
+  if (exact === true && rest.action !== "send" && rest.action !== "last") {
+    return {
+      ok: false,
+      kind: "invalid",
+      message: "'exact' is only valid for 'send' or 'last'.",
+    };
+  }
+  if (firstReply !== undefined && (rest.action !== "last" || !Array.isArray(rest.to))) {
+    return {
+      ok: false,
+      kind: "invalid",
+      message: "'firstReply' requires action='last' and a target array for 'to'.",
+    };
+  }
+  const value = {
+    ...rest,
+    ...(exact === true ? { exact: true as const } : {}),
+    ...(firstReply !== undefined ? { firstReply } : {}),
+  };
+  return { ok: true, tool: "intercom", value };
+}
+
 export function parseExternalToolCall(
   params: Readonly<Record<string, unknown>>,
 ): ParsedExternalToolCall {
   const name = typeof params["name"] === "string" ? params["name"] : "";
   switch (name) {
-    case "intercom": {
-      const checked = validateWith(
-        "intercom",
-        intercomValidator,
-        stripNullOptionals(params["arguments"], INTERCOM_REQUIRED_KEYS),
-      );
-      if (!checked.ok) {
-        return { ok: false, kind: "invalid", message: checked.message };
-      }
-      const { exact, ...rest } = checked.value;
-      if (exact === true && rest.action !== "send" && rest.action !== "last") {
-        return {
-          ok: false,
-          kind: "invalid",
-          message: "'exact' is only valid for 'send' or 'last'.",
-        };
-      }
-      return {
-        ok: true,
-        tool: "intercom",
-        value: exact === true ? { ...rest, exact: true } : rest,
-      };
-    }
+    case "intercom":
+      return parseIntercomCall(params["arguments"]);
     case "delegate": {
       const checked = validateWith(
         "delegate",
@@ -313,6 +328,9 @@ function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
 }
 
 function lastMcpDetails(details: Readonly<Record<string, unknown>>) {
+  if (details["skipped"] === true) {
+    return { skipped: true as const };
+  }
   const { error, reasonCode, recipient } = details;
   if (!isLastMessageResult(details) || "error" in details) {
     return {
@@ -337,6 +355,12 @@ function lastMcpDetails(details: Readonly<Record<string, unknown>>) {
   };
 }
 
+function rowNeedsSummary(row: Readonly<Record<string, unknown>>): boolean {
+  return (
+    row["isError"] === true || (isRecord(row["details"]) && row["details"]["skipped"] === true)
+  );
+}
+
 function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike) {
   if (call.tool !== "intercom" || result.details === undefined) {
     return;
@@ -356,11 +380,9 @@ function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike)
     typeof call.value.to !== "string" && isUnknownArray(details["results"])
       ? details["results"].filter(isRecord)
       : undefined;
-  // Clients that prefer structured results still need recovery guidance and row errors.
+  // Clients that prefer structured results still need recovery guidance, row errors, and skip notices.
   const summary =
-    action === "send" ||
-    result.isError === true ||
-    rows?.some((row) => row["isError"] === true) === true
+    action === "send" || result.isError === true || rows?.some(rowNeedsSummary) === true
       ? result.content.map(({ text }) => text).join("\n")
       : undefined;
   if (action === "send") {

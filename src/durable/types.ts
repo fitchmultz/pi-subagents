@@ -437,10 +437,11 @@ export type ExternalTransport = {
     input: ExternalLastInput & { to: string; entryId?: string },
     context: DurableContext,
   ) => Promise<Json>;
+  lastBatchFirstReply?: true;
   lastBatch?: (
-    input: ExternalLastInput & ExternalBatchInput,
+    input: ExternalLastInput & ExternalBatchInput & { firstReply?: boolean },
     context: DurableContext,
-  ) => Promise<{ results: (ExternalBatchRow & { ok: boolean })[] }>;
+  ) => Promise<{ results: (ExternalBatchRow & { ok: boolean; skipped?: boolean })[] }>;
   claim?: (
     input: { workingOn: string; conversationId?: number },
     context: DurableContext,

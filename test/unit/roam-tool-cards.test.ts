@@ -340,6 +340,51 @@ nodeTest(
       },
     );
 
+    await t.test(
+      "Intercom firstReply batches render skipped rows without error styling",
+      async () => {
+        const args = {
+          action: "last",
+          external: true,
+          to: ["Fast@desk", "Slow@desk"],
+          firstReply: true,
+        };
+        const h = memory({
+          externalTransport: {
+            send: async () => assert.fail("Expected batch read"),
+            lastBatchFirstReply: true,
+            lastBatch: async () => ({
+              results: [
+                { to: "Fast@desk", ok: true, text: "First answer", offset: 0, totalLength: 12 },
+                { to: "Slow@desk", ok: false, skipped: true, error: "Skipped after first reply." },
+              ],
+            }),
+          },
+        });
+        const call = intercomCall(args);
+        const receipt = await h.execution("intercom", args);
+        const live = liveReceipt(call, receipt);
+        const elements = collectElements(callMethod(intercom, "callDetail", { call: live }));
+        const lines = new Set(elements.map((el) => el.props["children"]));
+        assert.ok(lines.has("Fast@desk"));
+        assert.ok(lines.has("Slow@desk"));
+        assert.ok(lines.has("First answer"));
+        assert.equal(lines.has("Skipped after first reply."), false);
+        assert.equal(
+          elements.some(
+            (el) =>
+              typeof el.props["className"] === "string" && el.props["className"].includes("error"),
+          ),
+          false,
+        );
+        assert.equal(copy("en", "result", "", "skipped"), "Skipped");
+        assert.equal(copy("de", "result", "", "skipped"), "Übersprungen");
+        const history = { ...call, status: "done", subject: receipt.subject() };
+        assert.equal(headline("en", history), "Reply results for 2 peers · Reply read");
+        assert.equal(headline("de", history), "Antwortstatus für 2 Agenten · Antwort gelesen");
+      },
+    );
+
     await t.test("Intercom one-peer batches retain their name and delivery status", async () => {
       const args = {
         action: "send",

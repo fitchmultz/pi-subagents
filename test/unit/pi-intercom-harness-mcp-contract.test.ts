@@ -568,3 +568,87 @@ nodeTest("MCP argument validation rejects empty targets and journal IDs", () => 
     assert.equal(result.ok, false);
   }
 });
+
+nodeTest(
+  "stdio MCP forwards firstReply to the hub and surfaces skipped rows in structuredContent",
+  { timeout: 10_000 },
+  async (t) => {
+    for (const harness of harnesses) {
+      await t.test(harness, async (test) => {
+        isolatedAgent(test);
+        const receivedArgs: unknown[] = [];
+        await harnessControlServer(test, harnessControlSocketPath(), (socket, request) => {
+          if (request["type"] !== "tool") {
+            socket.end("{}\n");
+            return;
+          }
+          receivedArgs.push(request["args"]);
+          socket.end(
+            `${JSON.stringify({
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: "**fast**\nAnswer\n\n**slow**\nSkipped after first reply.",
+                  },
+                ],
+                isError: false,
+                details: {
+                  results: [
+                    {
+                      to: "fast",
+                      isError: false,
+                      details: {
+                        session: { id: "pi-fast", name: "fast", status: "idle", cwd },
+                        recipient: "pi-fast",
+                        entryId: "e-fast",
+                        text: "Answer",
+                        offset: 0,
+                        totalLength: 6,
+                      },
+                    },
+                    { to: "slow", isError: false, details: { skipped: true } },
+                  ],
+                },
+              },
+            })}\n`,
+          );
+        });
+        const { proc, closed } = spawnHarnessProcess(test, [harnessScript(harness, "mcp-server")]);
+        const lines = createInterface({ input: proc.stdout });
+        const call = async (id: number, args: unknown) => {
+          const response = once(lines, "line");
+          proc.stdin.write(intercomCall(id, args, "first-reply"));
+          return record(json(text((await response)[0]))["result"]);
+        };
+
+        const invalid = await call(1, { action: "last", to: "fast", firstReply: false });
+        assert.equal(invalid["isError"], true);
+        assert.match(textAt(invalid["content"]), /firstReply/u);
+        assert.equal(receivedArgs.length, 0);
+
+        const early = await call(2, {
+          action: "last",
+          to: ["fast", "slow"],
+          firstReply: true,
+        });
+        assert.equal(early["isError"], undefined);
+        assert.deepEqual(records(record(early["structuredContent"])["results"])[1], {
+          to: "slow",
+          isError: false,
+          details: { skipped: true },
+        });
+        assert.match(
+          text(record(early["structuredContent"])["summary"]),
+          /Skipped after first reply/u,
+        );
+        assert.deepEqual(receivedArgs, [
+          { action: "last", to: ["fast", "slow"], firstReply: true },
+        ]);
+
+        proc.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+      });
+    }
+  },
+);

@@ -107,6 +107,46 @@ nodeTest("external MCP schema uses string enums and preserves exact=true validat
   });
   assert.equal(exactList.ok, false);
 
+  const firstReplyProp = record(properties["firstReply"]);
+  assert.equal(firstReplyProp["type"], "boolean");
+
+  for (const firstReply of [true, false]) {
+    const valid = parseExternalToolCall({
+      name: "intercom",
+      arguments: { action: "last", to: ["peer-a", "peer-b"], firstReply },
+    });
+    assert.ok(valid.ok && valid.tool === "intercom");
+    assert.equal(Reflect.get(valid.value, "firstReply"), firstReply);
+
+    for (const invalidArgs of [
+      { action: "last", to: "peer-a", firstReply },
+      { action: "send", to: ["peer-a"], message: "hi", firstReply },
+      { action: "list", device: "all", firstReply },
+      { action: "status", firstReply },
+      { action: "claim", message: "busy", firstReply },
+    ]) {
+      assert.equal(
+        parseExternalToolCall({ name: "intercom", arguments: invalidArgs }).ok,
+        false,
+        JSON.stringify(invalidArgs),
+      );
+    }
+  }
+
+  const nullFirstReply = parseExternalToolCall({
+    name: "intercom",
+    arguments: { action: "last", to: "peer-a", firstReply: null },
+  });
+  assert.ok(nullFirstReply.ok && nullFirstReply.tool === "intercom");
+  assert.equal(Reflect.get(nullFirstReply.value, "firstReply"), undefined);
+
+  const singlePinned = parseExternalToolCall({
+    name: "intercom",
+    arguments: { action: "last", to: [" one ", "one"], entryId: "entry-1" },
+  });
+  assert.ok(singlePinned.ok && singlePinned.tool === "intercom");
+  assert.equal(singlePinned.value.entryId, "entry-1");
+
   const modelNull = parseExternalToolCall({
     name: "agent_runs",
     arguments: { action: "continue", id: "run-1", model: "null" },
@@ -116,6 +156,135 @@ nodeTest("external MCP schema uses string enums and preserves exact=true validat
   }
   assert.equal(modelNull.value.model, undefined);
 });
+
+nodeTest(
+  "ExternalMcpServer preserves per-row skipped details and summary on firstReply last batches",
+  async (t) => {
+    const writes: string[] = [];
+    t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    const server = new ExternalMcpServer({
+      extractContext: () => ({}),
+      execute: async () => ({
+        content: [
+          {
+            type: "text",
+            text: "**fast@desk**\nDone\n\n**slow@desk**\nSkipped after first reply.",
+          },
+        ],
+        isError: false,
+        details: {
+          results: [
+            {
+              to: "fast@desk",
+              isError: false,
+              details: {
+                session: {
+                  id: "pi-fast",
+                  name: "fast",
+                  status: "idle",
+                  cwd: "/private/path",
+                  model: "secret-model",
+                },
+                recipient: "pi-fast@desk",
+                entryId: "entry-1",
+                text: "Done",
+                offset: 0,
+                totalLength: 4,
+                latestTurnError: { entryId: "entry-2", error: "later turn failed" },
+              },
+            },
+            {
+              to: "slow@desk",
+              isError: false,
+              details: { skipped: true },
+            },
+            {
+              to: "missing@desk",
+              isError: true,
+              details: { error: true, reasonCode: "not_found" },
+            },
+          ],
+        },
+      }),
+    });
+
+    await server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "intercom",
+          arguments: {
+            action: "last",
+            to: ["fast@desk", "slow@desk", "missing@desk"],
+            firstReply: true,
+          },
+        },
+      }),
+    );
+    assert.equal(writes.length, 1);
+    const response = record(JSON.parse(writes[0] ?? "{}"));
+    const result = record(response["result"]);
+    assert.equal(result["isError"], undefined);
+    assert.deepEqual(result["structuredContent"], {
+      results: [
+        {
+          to: "fast@desk",
+          isError: false,
+          details: {
+            session: { id: "pi-fast", name: "fast", status: "idle" },
+            recipient: "pi-fast@desk",
+            entryId: "entry-1",
+            text: "Done",
+            offset: 0,
+            totalLength: 4,
+            latestTurnError: { entryId: "entry-2", error: "later turn failed" },
+          },
+        },
+        {
+          to: "slow@desk",
+          isError: false,
+          details: { skipped: true },
+        },
+        {
+          to: "missing@desk",
+          isError: true,
+          details: { error: true, reasonCode: "not_found" },
+        },
+      ],
+      summary: "**fast@desk**\nDone\n\n**slow@desk**\nSkipped after first reply.",
+    });
+
+    // Legacy MCP protocol keeps skipped text in content without structuredContent.
+    await server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26" },
+      }),
+    );
+    await server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "intercom",
+          arguments: { action: "last", to: ["fast@desk", "slow@desk"], firstReply: true },
+        },
+      }),
+    );
+    const legacy = record(record(JSON.parse(writes[2] ?? "{}"))["result"]);
+    assert.equal(legacy["structuredContent"], undefined);
+    assert.equal(legacy["isError"], undefined);
+    assert.match(JSON.stringify(legacy["content"]), /Skipped after first reply/u);
+  },
+);
 
 nodeTest(
   "ExternalMcpServer keeps numeric and string JSON-RPC IDs distinct for cancellation",

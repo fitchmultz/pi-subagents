@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import type { SubagentsHostAdapters } from "../../src/durable/index.ts";
-import { records, text } from "../support/assertions.ts";
+import { record, records, text } from "../support/assertions.ts";
 import { memory } from "../support/durable-engine-memory.ts";
 
 nodeTest(
@@ -205,5 +205,236 @@ nodeTest(
       { to, exact: false, offset: 1, limit: 2, operationId: 22, conversationId: 64 },
     ]);
     assert.equal(h.memos.has("21:external.intent"), false);
+  },
+);
+
+nodeTest(
+  "external last forwards firstReply only to capable transports, preserves skipped rows as non-errors, and validates illegal placements",
+  async () => {
+    const calls: unknown[] = [];
+    const wireResults = [
+      {
+        to: "Slow@desk",
+        ok: false,
+        skipped: true,
+        error: "Skipped after first reply.",
+      },
+      {
+        to: "Fast@desk",
+        ok: true,
+        entryId: "entry-1",
+        text: "Ready",
+        offset: 0,
+        totalLength: 5,
+        latestTurnError: { entryId: "err-2", error: "later turn failed" },
+      },
+    ];
+    let capable = true;
+    const dynamicTransport: NonNullable<SubagentsHostAdapters["externalTransport"]> = {
+      send: async () => assert.fail("History read must not call send"),
+      lastBatch: async (input) => {
+        calls.push(input);
+        return { results: wireResults };
+      },
+    };
+    Object.defineProperty(dynamicTransport, "lastBatchFirstReply", {
+      enumerable: true,
+      get: () => (capable ? true : undefined),
+    });
+    const h = memory({
+      hostAdapters: () => ({ externalTransport: dynamicTransport }),
+    });
+
+    // Preserves first-input order, case-sensitive IDs, latestTurnError, and non-error skipped status.
+    const early = await h.execution(
+      "intercom",
+      {
+        action: "last",
+        external: true,
+        to: ["Fast@desk", "Slow@desk", "Fast@desk"],
+        firstReply: true,
+        exact: true,
+      },
+      30,
+      64,
+    );
+    assert.notEqual(early.isError, true);
+    assert.deepEqual(early.output, {
+      results: [wireResults[1], wireResults[0]],
+    });
+    assert.deepEqual(
+      records(early.details["results"]).map((row) => [row["to"], row["status"], row["skipped"]]),
+      [
+        ["Fast@desk", "read", undefined],
+        ["Slow@desk", "skipped", true],
+      ],
+    );
+    assert.deepEqual(records(early.details["results"])[0]?.["latestTurnError"], {
+      entryId: "err-2",
+      error: "later turn failed",
+    });
+    assert.deepEqual(early.subject(), { action: "last", status: "read", count: 2 });
+
+    // firstReply: false stays exhaustive and omits firstReply on transport input.
+    await h.execution(
+      "intercom",
+      { action: "last", external: true, to: ["Fast@desk"], firstReply: false },
+      31,
+      64,
+    );
+
+    // Legacy transport without lastBatchFirstReply preserves exhaustive fallback without firstReply.
+    capable = false;
+    await h.execution(
+      "intercom",
+      { action: "last", external: true, to: ["Fast@desk", "Slow@desk"], firstReply: true },
+      32,
+      64,
+    );
+
+    assert.deepEqual(calls, [
+      {
+        to: ["Fast@desk", "Slow@desk"],
+        exact: true,
+        firstReply: true,
+        operationId: 30,
+        conversationId: 64,
+      },
+      { to: ["Fast@desk"], operationId: 31, conversationId: 64 },
+      { to: ["Fast@desk", "Slow@desk"], operationId: 32, conversationId: 64 },
+    ]);
+    assert.equal(Object.hasOwn(record(calls[1]), "firstReply"), false);
+    assert.equal(Object.hasOwn(record(calls[2]), "firstReply"), false);
+
+    // Reject firstReply (both true and false) outside external action:"last" with a target array.
+    for (const firstReply of [true, false]) {
+      for (const invalid of [
+        { action: "last", external: true, to: "Fast@desk", firstReply },
+        { action: "last", to: "main", firstReply },
+        { action: "last", external: false, to: ["Fast@desk"], firstReply },
+        { action: "send", external: true, to: ["Fast@desk"], message: "hi", firstReply },
+        { action: "list", external: true, device: "all", firstReply },
+        { action: "status", external: true, firstReply },
+        { action: "claim", external: true, message: "busy", firstReply },
+      ]) {
+        await assert.rejects(h.call("intercom", invalid), /firstReply/);
+      }
+    }
+    // Reject entryId on any array target (even single-element arrays).
+    await assert.rejects(
+      h.call("intercom", {
+        action: "last",
+        external: true,
+        to: ["Fast@desk"],
+        entryId: "entry-1",
+      }),
+      /one recipient/,
+    );
+  },
+);
+
+nodeTest(
+  "external last batch handles mixed read/failed/skipped rows and rejects contradictory or skipped-only responses",
+  async () => {
+    const h = memory({
+      externalTransport: {
+        send: async () => assert.fail("Unexpected send"),
+        lastBatchFirstReply: true,
+        lastBatch: async ({ operationId }) => {
+          if (operationId === 40) {
+            return {
+              results: [
+                { to: "Missing@desk", ok: false, error: "Session not found" },
+                {
+                  to: "Fast@desk",
+                  ok: true,
+                  entryId: "e1",
+                  text: "Answer",
+                  offset: 0,
+                  totalLength: 6,
+                },
+                { to: "Slow@desk", ok: false, skipped: true },
+              ],
+            };
+          }
+          if (operationId === 41) {
+            return {
+              results: [
+                { to: "Contradict@desk", ok: true, skipped: true },
+                { to: "Conflict@desk", ok: true, text: "A" },
+                {
+                  to: "Conflict@desk",
+                  ok: false,
+                  skipped: true,
+                  error: "Skipped after first reply.",
+                },
+              ],
+            };
+          }
+          return {
+            results: [
+              {
+                to: "OnlySkipped@desk",
+                ok: false,
+                skipped: true,
+                error: "Skipped after first reply.",
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    const mixed = await h.execution(
+      "intercom",
+      {
+        action: "last",
+        external: true,
+        to: ["Missing@desk", "Fast@desk", "Slow@desk"],
+        firstReply: true,
+      },
+      40,
+    );
+    assert.notEqual(mixed.isError, true);
+    assert.equal(mixed.details["status"], "partial");
+    assert.deepEqual(
+      records(mixed.details["results"]).map((row) => [row["to"], row["status"]]),
+      [
+        ["Missing@desk", "failed"],
+        ["Fast@desk", "read"],
+        ["Slow@desk", "skipped"],
+      ],
+    );
+    assert.deepEqual(records(mixed.output["results"])[2], {
+      to: "Slow@desk",
+      ok: false,
+      skipped: true,
+      error: "Skipped after first reply.",
+    });
+
+    const malformed = await h.execution(
+      "intercom",
+      {
+        action: "last",
+        external: true,
+        to: ["Contradict@desk", "Conflict@desk"],
+        firstReply: true,
+      },
+      41,
+    );
+    assert.equal(malformed.isError, true);
+    assert.equal(malformed.details["status"], "failed");
+    for (const row of records(malformed.output["results"])) {
+      assert.equal(row["ok"], false);
+      assert.equal(row["skipped"], undefined);
+    }
+
+    const skippedOnly = await h.execution(
+      "intercom",
+      { action: "last", external: true, to: ["OnlySkipped@desk"], firstReply: true },
+      42,
+    );
+    assert.equal(skippedOnly.isError, true);
+    assert.equal(skippedOnly.details["status"], "failed");
   },
 );

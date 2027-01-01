@@ -90,12 +90,23 @@ export async function consumeDurableContract(
   const externalTransport: ExternalTransport = {
     send: async (_input, _ctx) => ({ ok: true }) satisfies Json,
   };
+  const firstReplyTransport: ExternalTransport = {
+    send: async (_input, _ctx) => ({ ok: true }) satisfies Json,
+    lastBatchFirstReply: true,
+    lastBatch: async (input, _ctx) => ({
+      results: input.to.map((to) =>
+        input.firstReply === true
+          ? { to, ok: false, skipped: true, error: "Skipped after first reply." }
+          : { to, ok: true, text: "ready" },
+      ),
+    }),
+  };
   const hostLocation: HostLocationAdapter = {
     prepare: async (_input, _ctx) => ({ cwd: "/tmp/worktree" }) satisfies Json,
     apply: async (_input, _ctx) => undefined,
   };
   const adapters: SubagentsHostAdapters = {
-    externalTransport,
+    externalTransport: firstReplyTransport,
     modelThinkingLevel: (_provider, _modelId) => thinking,
   };
   const options: SubagentsDurableOptions = {
