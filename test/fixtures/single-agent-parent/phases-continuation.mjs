@@ -1,5 +1,5 @@
 import { hasErrorCode } from "../../../src/shared/unknown.ts";
-import { isToolResultEntry } from "./harness.mjs";
+import { isAssistantEntry, isToolResultEntry } from "./harness.mjs";
 import { until } from "./process-observation.mjs";
 import {
   ActorIdentitySchema,
@@ -30,6 +30,9 @@ export async function cancellation(fixture) {
     completionNotice,
     faux,
     fauxAssistantMessage,
+    getAgentAPI,
+    manager,
+    notices,
     requests,
     resultEntries,
     root,
@@ -59,6 +62,8 @@ export async function cancellation(fixture) {
   await until(() => faux.state.callCount > callsBefore, "parent provider request is active");
   await session.abort();
   await parentTurn;
+  assert.equal(manager.getBranch().findLast(isAssistantEntry)?.message.stopReason, "aborted");
+  await session.reload();
   const signal = new AbortController().signal;
   const live = await runsTool().execute("existing-still-live", { action: "inspect", id }, signal);
   assert.equal(runDetails(live).process?.live, true);
@@ -68,8 +73,45 @@ export async function cancellation(fixture) {
     false,
     "aborting a parent turn never stops asynchronous child work",
   );
-  fs.writeFileSync(path.join(root, "release-existing"), "release");
+  const api = getAgentAPI();
+  assert.ok(api !== undefined);
+  /** @type {unknown[]} */
+  const activity = [];
+  const unsubscribe = api.events.on("pi-subagents:children-active", (active) =>
+    activity.push(active),
+  );
+  let resumedRequest = "";
+  faux.setResponses([
+    (context) => {
+      resumedRequest = JSON.stringify(context.messages);
+      return fauxAssistantMessage("PARENT_RESUMED");
+    },
+  ]);
+  const stoppedCalls = faux.state.callCount;
+  try {
+    await until(() => activity.includes(true), "replacement coordinator polls the live child");
+    fs.writeFileSync(path.join(root, "release-existing"), "release");
+    await until(() => activity.includes(false), "replacement coordinator observes child exit");
+    await session.waitForIdle();
+    assert.equal(
+      readValidated(ResultSchema, path.join(runDir(id), "result.json")).status,
+      "completed",
+    );
+    assert.equal(
+      faux.state.callCount,
+      stoppedCalls,
+      "child completion cannot wake a stopped parent",
+    );
+    assert.equal(notices().length, 0, "no child report was published before new input");
+  } finally {
+    unsubscribe();
+  }
+  await session.prompt("Resume after Stop");
   const completed = await settled(id);
+  assert.equal(faux.state.callCount, stoppedCalls + 1);
+  assert.ok(resumedRequest.includes("Resume after Stop"));
+  assert.equal(resumedRequest.split(`Agent run ${id}: completed.`).length - 1, 1);
+  assert.equal(notices().length, 1);
   assert.equal(runDetails(completed).output?.text ?? "", "CHILD_LITERAL_RESULT:HOLD:existing");
   faux.setResponses([
     fauxAssistantMessage(

@@ -18,8 +18,14 @@ import {
   recoveryReply,
   startRecoveryProvider,
 } from "../fixtures/agent-runner-recovery-provider.ts";
-import { resultPath, startRunnerChild, waitForResult } from "../support/agent-runner.ts";
-import { record, text, textAt } from "../support/assertions.ts";
+import {
+  assertRunnerProviderPrompts,
+  resultPath,
+  runnerPromptText,
+  startRunnerChild,
+  waitForResult,
+} from "../support/agent-runner.ts";
+import { record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 
 const authHelper = fileURLToPath(new URL("../fixtures/preflight-auth-command.ts", import.meta.url));
@@ -156,8 +162,9 @@ for (const scenario of [
     assert.equal(fs.readFileSync(path.join(directory, "output.txt"), "utf8"), recoveryReply);
     assert.equal(fs.readFileSync(path.join(cwd, "changes.txt"), "utf8"), "saved change\n");
     assert.deepEqual(
-      userMessages.map(({ content }) => (typeof content === "string" ? content : textAt(content))),
+      userMessages.map(runnerPromptText),
       [assignment, guidance],
+      "journal keeps the original prompt text",
     );
     assert.deepEqual(
       toolResults.map(({ toolCallId, toolName, isError }) => ({ toolCallId, toolName, isError })),
@@ -185,10 +192,12 @@ for (const scenario of [
     );
     for (const { sessionId, messages: wireMessages, reply } of provider.requests) {
       assert.equal(sessionId, launch.sessionId);
-      const prompts = wireMessages
-        .filter((message) => message["role"] === "user")
-        .map(({ content }) => (typeof content === "string" ? content : textAt(content)));
-      assert.deepEqual(prompts, [assignment, guidance]);
+      await assertRunnerProviderPrompts(
+        launch,
+        wireMessages,
+        [assignment, guidance],
+        `provider ${reply} request preserves the prompt and sender`,
+      );
       const tools = wireMessages.filter((message) => message["role"] === "tool");
       assert.deepEqual(
         tools.map((message) => [message["tool_call_id"], message["content"]]),

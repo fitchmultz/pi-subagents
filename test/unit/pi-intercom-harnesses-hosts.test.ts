@@ -250,6 +250,7 @@ nodeTest("external notices prefer explicit details.status over result.status", (
     owner: "claude-conv-1234",
     message: {
       customType: "agent-completion",
+      origin: { kind: "agent", name: "test" },
       content: "Child exited before saving a result.",
       display: true,
       details: { status: "interrupted", result: { status: "completed" } },

@@ -1,5 +1,6 @@
 import type * as schema from "@earendil-works/pi-schema";
 import type { Attachment } from "../pi-intercom/types.ts";
+import type { MessageOrigin } from "../shared/message-origin.ts";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
 type Described = { readonly description?: string };
@@ -114,7 +115,7 @@ type InputFields = {
             | { source: object }
           ))
       )[];
-  entry?: { kind: string; data?: Json };
+  entry?: { kind: string; data?: Json; origin?: MessageOrigin };
 };
 export type InputNotice = {
   kind: "report";

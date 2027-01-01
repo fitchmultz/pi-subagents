@@ -7,6 +7,7 @@ import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record, text } from "../support/assertions.ts";
 import {
   createNativeIntercomReplay,
+  failNativePreparation,
   gate,
   at,
   registeredTool,
@@ -327,6 +328,7 @@ for (const { count, reload, repeat } of [
 nodeTest("native abort during restored busy handoff recovers cleared steers once", async (t) => {
   const responseGate = gate(t);
   const receiver = await makeSession(t, "busy-handoff-abort", { hasUI: true });
+  receiver.session.setSteeringMode("all");
   receiver.faux.setResponses([
     async () => {
       await responseGate.promise;
@@ -387,7 +389,8 @@ nodeTest("native abort during restored busy handoff recovers cleared steers once
   await running;
   await aborting;
   assert.equal(nativeQueuedAtClear, true, "the clear must remove real native queued work");
-  await waitFor(() => receiver.settled() >= 2 && receiver.session.isIdle, "cleared steer recovery");
+  assert.equal(receiver.faux.state.callCount, 1, "Stop must not launch a recovery turn");
+  await receiver.session.prompt("Resume the cleared steers");
   for (const id of receiver.sends) {
     assert.equal(receiver.visible(id).length, 1, id);
   }
@@ -483,53 +486,88 @@ nodeTest("native sends initiated during recovery reach the next tool boundary", 
   assert.deepEqual(receiver.errors, []);
 });
 
-nodeTest(
-  "native abort retaining custom queues survives consecutive reloads without duplicating",
-  async (t) => {
-    const responseGate = gate(t);
-    const receiver = await makeSession(t, "retained-abort");
-    receiver.session.setSteeringMode("all");
-    receiver.faux.setResponses([
-      async () => {
-        await responseGate.promise;
-        return fauxAssistantMessage("Cancelled response");
-      },
-      fauxAssistantMessage("Steered work"),
-    ]);
-    const running = receiver.session.prompt("Start abortable work");
-    await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
-    await receiver.send("retained-steer");
-    await receiver.send("retained-steer-second", { text: "second retained steer" });
-    await waitFor(
-      async () => (await receiver.status()).includes("Pending inbound messages: 2"),
-      "native custom queues",
-    );
-    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-    const aborting = receiver.session.abort();
-    responseGate.resolve();
-    await running;
-    await aborting;
-    assert.match(await receiver.status(), /Pending inbound messages: 2/);
-    assert.equal(receiver.faux.state.callCount, 1);
-    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-    await receiver.session.reload();
-    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-    assert.equal(receiver.faux.state.callCount, 1);
-    await receiver.session.reload();
-    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-    assert.equal(receiver.faux.state.callCount, 1);
-    await receiver.session.prompt("Resume retained work");
-    for (const id of receiver.sends) {
-      assert.equal(receiver.visible(id).length, 1, id);
-    }
-    assert.equal(receiver.faux.state.callCount, 2);
-    assert.match(await receiver.status(), /Pending inbound messages: 0/);
-    assert.deepEqual(receiver.errors, []);
-    t.diagnostic(
-      "retained native queues survive consecutive reloads; next prompt delivers both once, without a recovery-only turn.",
-    );
-  },
-);
+for (const wake of ["prompt", "peer"] as const) {
+  nodeTest(
+    `native Stop retains Intercom FIFO through reloads until explicit ${wake} wake`,
+    async (t) => {
+      const responseGate = gate(t);
+      const receiver = await makeSession(t, `retained-abort-${wake}`);
+      receiver.session.setSteeringMode("all");
+      const providerMail: string[][] = [];
+      receiver.faux.setResponses([
+        async () => {
+          await responseGate.promise;
+          return fauxAssistantMessage("Cancelled response");
+        },
+        ({ messages }) => {
+          providerMail.push(JSON.stringify(messages).match(/retained-mail-[abc]/gu) ?? []);
+          return fauxAssistantMessage("Steered work");
+        },
+      ]);
+      const running = receiver.session.prompt("Start abortable work");
+      await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
+      await receiver.send("retained-a", { text: "retained-mail-a" });
+      await receiver.send("retained-b", { text: "retained-mail-b" });
+      await waitFor(
+        async () => (await receiver.status()).includes("Pending inbound messages: 2"),
+        "native custom queues",
+      );
+      assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+      const aborting = receiver.session.abort();
+      responseGate.resolve();
+      await running;
+      await aborting;
+      assert.match(await receiver.status(), /Pending inbound messages: 2/);
+      assert.equal(receiver.faux.state.callCount, 1);
+      assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+      await receiver.session.reload();
+      assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+      assert.equal(receiver.faux.state.callCount, 1);
+      await receiver.session.reload();
+      assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+      assert.equal(receiver.faux.state.callCount, 1);
+      if (wake === "peer") {
+        const initialUser = receiver.session.sessionManager
+          .getEntries()
+          .find((entry) => entry.type === "message" && entry.message.role === "user");
+        // The public 1.12 SDK does not implement origin-aware custom wake ordering.
+        if (at(initialUser, "message", "origin", "kind") !== "human") {
+          t.skip("requires Pi's origin-aware native custom wake");
+          return;
+        }
+        await receiver.send("retained-c", { text: "retained-mail-c" });
+        await waitFor(
+          () => receiver.settled() === 2 && receiver.session.isIdle,
+          "the fresh peer's native wake settles",
+        );
+      } else {
+        await receiver.session.prompt("Resume retained work");
+      }
+      assert.deepEqual(providerMail, [
+        wake === "peer"
+          ? ["retained-mail-a", "retained-mail-b", "retained-mail-c"]
+          : ["retained-mail-a", "retained-mail-b"],
+      ]);
+      const placements = receiver.session.sessionManager
+        .getEntries()
+        .filter((entry) => entry.type === "custom_message" && inboundId(entry) !== undefined);
+      assert.deepEqual(placements.map(inboundId), receiver.sends);
+      for (const id of receiver.sends) {
+        assert.equal(receiver.visible(id).length, 1, id);
+        assert.equal(
+          record(provenance(receiver, id)["receipt"])["placementEntryId"],
+          receiver.visible(id)[0]?.id,
+        );
+      }
+      assert.equal(receiver.faux.state.callCount, 2);
+      assert.match(await receiver.status(), /Pending inbound messages: 0/);
+      assert.deepEqual(receiver.errors, []);
+      t.diagnostic(
+        "retained native queues survive consecutive reloads; next prompt delivers both once, without a recovery-only turn.",
+      );
+    },
+  );
+}
 
 nodeTest(
   "native reload upgrades a legacy retained native steer without duplicate placement",
@@ -788,19 +826,8 @@ for (const cancel of [false, true]) {
           });
           pi.on("before_agent_start", (event) => {
             if ("prompt" in event && event.prompt === "Fail preparation") {
-              // Pi catches errors thrown by handlers. Fail when the SDK consumes the
-              // returned draft, after all before_agent_start handlers have run.
-              return {
-                message: {
-                  customType: "broken-preparation",
-                  display: false,
-                  get content(): string {
-                    throw new Error("Failed to prepare draft");
-                  },
-                },
-              };
+              failNativePreparation(event);
             }
-            return;
           });
           pi.on("session_before_compact", async () => {
             entered.resolve();

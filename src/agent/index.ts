@@ -697,7 +697,7 @@ class AgentRuntime {
         pendingCustomMessages: event.pendingCustomMessages,
       });
     }
-    this.completion?.settled();
+    this.completion?.settled(event.aborted);
   };
   register(): void {
     if (!this.child) {

@@ -145,6 +145,9 @@ export async function openParentSession({
     retry: { enabled: false },
     // Native peekQueuedMessages previews only the next turn's selected messages.
     ...(phase === "queue-retain" ? { steeringMode: "all" } : {}),
+    ...(phase === "queue-steer" || phase === "queue-retain-one"
+      ? { steeringMode: "one-at-a-time" }
+      : {}),
   });
   settings.setProjectTrusted(true);
   if (phase === "extension-handle-exit") {
@@ -242,7 +245,7 @@ export async function openParentSession({
       JSON.stringify({ ...configured, extensions: [...configured.extensions, cwdOwner] }),
     );
   }
-  /** @type {{ events: { emit: (event: string, payload: unknown) => void } } | undefined} */
+  /** @type {import("@earendil-works/pi-coding-agent").ExtensionAPI | undefined} */
   let agentAPI;
   /** @type {{ toolCallId: string, isError?: boolean, result?: { content?: unknown, details?: unknown } }[]} */
   const toolEnds = [];

@@ -6,6 +6,7 @@ import {
   sendContentProblem,
 } from "../shared/intercom-text.ts";
 import { sliceUtf16Page } from "../shared/utf16-page.ts";
+import type { MessageOrigin } from "../shared/message-origin.ts";
 import type { SavedChildModelSync } from "./host-sync.ts";
 import type {
   AgentChange,
@@ -335,6 +336,7 @@ export type Member = {
 export type PendingMessage = {
   operationId: number;
   content: string;
+  origin?: MessageOrigin | undefined;
   keep: boolean;
   sibling?: true;
   beforePrimary?: true;

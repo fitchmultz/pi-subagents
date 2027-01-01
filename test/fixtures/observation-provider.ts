@@ -6,6 +6,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  contentText,
   createAssistantMessageEventStream,
   createFauxCore,
   createProvider,
@@ -33,12 +34,11 @@ type Update =
 
 function promptOf(context: TranscriptContext): string {
   const user = context.messages.find((message) => message.role === "user");
-  if (typeof user?.content === "string") {
-    return user.content;
-  }
-  return (user?.content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("");
+  const prompt = user === undefined ? "" : contentText(user.content, "");
+  // Fitch Pi attributes delegated prompts in provider input, while keeping the token unchanged.
+  return prompt.replace(/^\[parent(?::[^\]\r\n]+)?\] (OBS_[A-Z]+) \[\/parent\]$/u, "$1");
 }
-function responseFor(context: TranscriptContext): FauxContentBlock[] {
+function responseFor(context: TranscriptContext, prompt: string): FauxContentBlock[] {
   const results = context.messages.flatMap((message) =>
     message.role === "toolResult" ? [message] : [],
   );
@@ -49,7 +49,6 @@ function responseFor(context: TranscriptContext): FauxContentBlock[] {
     });
     return [fauxText(`TOOLS_DONE ${summary.join(" ")} ${observationText(SIZES.finalText, "f")}`)];
   }
-  const prompt = promptOf(context);
   const blocks: FauxContentBlock[] = [fauxThinking(observationText(SIZES.thinking, "k"))];
   if (["OBS_TEXT", "OBS_BENCH", "OBS_FAULT", "OBS_REWRITE", "OBS_MANY"].includes(prompt)) {
     blocks.push(fauxText(observationText(SIZES.text)));
@@ -265,7 +264,8 @@ export default function observationFixture(pi: ExtensionAPI): void {
   };
   const stream: StreamFunction = (model, context, options) => {
     const outer = createAssistantMessageEventStream();
-    const content = responseFor(context);
+    const prompt = promptOf(context);
+    const content = responseFor(context, prompt);
     const toolUse = content.some((block) => block.type === "toolCall");
     const message: AssistantMessage = {
       ...fauxAssistantMessage(content, { stopReason: toolUse ? "toolUse" : "stop" }),
@@ -274,7 +274,7 @@ export default function observationFixture(pi: ExtensionAPI): void {
       model: model.id,
     };
     milestone("request");
-    play(outer, message, promptOf(context), options?.signal).catch((error: unknown) => {
+    play(outer, message, prompt, options?.signal).catch((error: unknown) => {
       const failed: AssistantMessage = {
         ...message,
         stopReason: "error",

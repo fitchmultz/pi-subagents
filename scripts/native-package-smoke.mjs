@@ -115,6 +115,23 @@ function assertObservations(observations) {
   );
 }
 
+/**
+ * @param {import("@earendil-works/pi-coding-agent").AgentSession} actor
+ * @param {readonly import("@earendil-works/pi-coding-agent").AgentSessionEvent[]} events
+ * @param {AbortSignal} signal
+ */
+async function waitForActorCompletion(actor, events, signal) {
+  while (actor.getLastAssistantText() !== "PACKED_PARENT_COMPLETE") {
+    const last = events.findLast((event) => event.type === "message_end");
+    if (last?.message.role === "assistant" && last.message.stopReason === "error") {
+      throw new Error(last.message.errorMessage ?? "Native package smoke assistant failed");
+    }
+    // Observe the native completion notification turn, not a fixed delay.
+    await delay(25, undefined, { signal });
+  }
+  await raceWithAbort(signal, () => actor.waitForIdle());
+}
+
 async function shutdownSession(
   /** @type {import("@earendil-works/pi-coding-agent").AgentSession} */ session,
 ) {
@@ -210,10 +227,14 @@ try {
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
+import * as ai from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 import { Type } from ${JSON.stringify(pathToFileURL(hostRequire.resolve("typebox")).href)};
+const { fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools, projectUserMessage } = ai;
+const childPrompt = ${JSON.stringify(prompt)};
+const projectsSenders = typeof projectUserMessage === "function";
 export default function(pi) {
-  const child = Boolean(process.env.PI_INTERCOM_PARENT_SESSION_ID);
+  const parent = process.env.PI_INTERCOM_PARENT_SESSION_ID;
+  const child = Boolean(parent);
   const faux = fauxProvider({ provider: "packed-probe", models: [{ id: "native" }], tokensPerSecond: 1000000 });
   const observe = (value) => appendFileSync(${JSON.stringify(observations)}, JSON.stringify({ child, pid: process.pid, ...value }) + "\\n");
   globalThis.fetch = async () => { observe({ networkAttempt: true }); throw new Error("Native package smoke forbids all network requests"); };
@@ -248,12 +269,16 @@ export default function(pi) {
         assert.equal(tools.includes("agent_runs"), false);
         assert.ok(tools.includes("intercom"));
         const user = context.messages.findLast(message => message.role === "user");
-        assert.equal(typeof user.content === "string" ? user.content : user.content.map(part => part.text ?? "").join(""), ${JSON.stringify(prompt)});
+        assert.ok(user, "child model request contains its delegated user message");
+        const expected = projectsSenders
+          ? "[parent:" + parent + "] " + childPrompt + " [/parent]"
+          : childPrompt;
+        assert.equal(typeof user.content === "string" ? user.content : user.content.map(part => part.text ?? "").join(""), expected);
       } else {
         assert.deepEqual([...tools].sort(), ${JSON.stringify(expectedTools)});
       }
       observe({ tools, requested: true });
-      return fauxAssistantMessage(fauxToolCall(child ? "packed_probe" : "delegate", child ? { value: "native-tool-input" } : { prompt: ${JSON.stringify(prompt)}, name: "packed-native" }), { stopReason: "toolUse" });
+      return fauxAssistantMessage(fauxToolCall(child ? "packed_probe" : "delegate", child ? { value: "native-tool-input" } : { prompt: childPrompt, name: "packed-native" }), { stopReason: "toolUse" });
     },
     (context) => {
       const result = context.messages.findLast(message => message.role === "toolResult");
@@ -266,7 +291,13 @@ export default function(pi) {
     },
     ...(child ? [] : [(context) => {
       const notice = context.messages.at(-1);
-      const text = typeof notice.content === "string" ? notice.content : notice.content.map(part => part.text ?? "").join("");
+      let text = typeof notice.content === "string" ? notice.content : notice.content.map(part => part.text ?? "").join("");
+      if (projectsSenders) {
+        const open = "[agent:packed-native] ";
+        const close = " [/agent]";
+        assert.ok(text.startsWith(open) && text.endsWith(close), text);
+        text = text.slice(open.length, -close.length);
+      }
       assert.match(text, /: completed\\. Name: "packed-native"\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] For review\\.\\nPACKED_NATIVE_COMPLETE(?:\\n|$)/, text);
       observe({ consumedCompletion: true, calls: faux.state.callCount });
       return fauxAssistantMessage("PACKED_PARENT_COMPLETE");
@@ -453,11 +484,7 @@ export default function(pi) {
         "PACKED_LAUNCH_RECEIPT_SEEN",
         JSON.stringify({ errors, messages: relevantEvents() }),
       );
-      while (actor.getLastAssistantText() !== "PACKED_PARENT_COMPLETE") {
-        // Observe the native completion notification turn, not a fixed delay.
-        await delay(25, undefined, { signal: cancellation.signal });
-      }
-      await raceWithAbort(cancellation.signal, () => actor.waitForIdle());
+      await waitForActorCompletion(actor, events, cancellation.signal);
     } finally {
       clearTimeout(watchdog);
     }

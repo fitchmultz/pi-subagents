@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Attributed } from "../shared/message-origin.ts";
 import { textSpan } from "../shared/message-text.ts";
 import { formatCompletionOutput } from "./completion-budget.ts";
 import type { Launch, Result } from "./contracts.ts";
@@ -9,7 +10,7 @@ export interface Completion {
   readonly owner: string;
   readonly id: string;
   readonly inlineBytes?: number;
-  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
+  readonly message: Attributed<Parameters<ExtensionAPI["sendMessage"]>[0]>;
 }
 
 function reportName(launch: Launch): string {
@@ -33,6 +34,7 @@ export function interruption(launch: Launch): Completion {
     id,
     message: {
       customType: "agent-completion",
+      origin: { kind: "extension", name: "subagents" },
       display: true,
       content: `Child run ${id}: interrupted.${reportName(launch)} The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
       // completed identifies a terminal notice in the native receipt index, not a saved Result.
@@ -82,6 +84,7 @@ export function notification(
     inlineBytes: output?.inlineBytes ?? 0,
     message: {
       customType: "agent-completion",
+      origin: { kind: "agent", name: launch.name ?? launch.sessionId },
       display: true,
       content: `${header}${output?.text ?? ""}`,
       details: {

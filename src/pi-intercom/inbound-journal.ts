@@ -193,10 +193,13 @@ export class InboundJournal {
   get hasQueued(): boolean {
     return this.active.size > 0 && this.active.values().some((state) => state.kind === "queued");
   }
-  queued(): readonly PendingInboundMessage[] {
+  queued(includeHandoffs = false, startingId?: string): readonly PendingInboundMessage[] {
     const result: PendingInboundMessage[] = [];
     for (const state of this.active.values()) {
-      if (state.kind === "queued") {
+      if (
+        state.entry.message.id !== startingId &&
+        (state.kind === "queued" || (includeHandoffs && state.kind === "handoff"))
+      ) {
         result.push(state.entry);
       }
     }

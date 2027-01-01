@@ -11,6 +11,7 @@ import {
   runCheck,
 } from "./common.ts";
 import {
+  actorInputText,
   allConversationEntries,
   allUserText,
   createRoutedResponder,
@@ -47,10 +48,10 @@ export async function checkReviewGuidance(
         { length: scenario === "continued primary" || scenario === "without tools" ? 8 : 2 },
         (_, index) => `queued review guidance ${index + 1}`,
       );
-      const queuedText = guidance.join("\n---\n");
       const beforeReview = Promise.withResolvers();
       const openReview = Promise.withResolvers();
       const finishChild = Promise.withResolvers();
+      let rootId: number;
       let childId: number;
       let runId: number;
       let resumedPrompt: string | undefined;
@@ -158,6 +159,7 @@ export async function checkReviewGuidance(
         steeringMode: "all",
         responses: createRoutedResponder(async (request) => {
           const prompt = latestUserText(request);
+          const childPrimary = actorInputText(host, primary, "parent", rootId);
           const toolResult = lastNonSystemMessage(request)?.["role"] === "toolResult";
           if (!toolResult && prompt.startsWith("queue: ")) {
             return makeToolCallMessage(helpers, [
@@ -174,12 +176,12 @@ export async function checkReviewGuidance(
             case "stop reviewed child":
               return makeToolCallMessage(helpers, [["agent_runs", { action: "stop", runId }]]);
           }
-          if (prompt === primary && !toolRan) {
+          if (prompt === childPrimary && !toolRan) {
             return makeTextMessage(helpers, draft);
           }
-          if (allUserText(request).includes(primary)) {
+          if (allUserText(request).split("\n---\n").includes(childPrimary)) {
             if (scenario === "without tools") {
-              if (prompt !== decision) {
+              if (prompt !== actorInputText(host, decision, "extension")) {
                 received ??= allUserText(request);
               }
               return makeTextMessage(helpers, "done");
@@ -196,6 +198,7 @@ export async function checkReviewGuidance(
       });
       try {
         const { root, harness } = opened;
+        rootId = assertNumber(getProp(root, "id"), "review fixture parent conversation");
         async function invoke(prompt: string, name: string) {
           assert.equal((await submitAndWait(host, root, prompt))["status"], "done");
           const result = findToolResults(await allConversationEntries(host, root), name).at(-1);
@@ -265,6 +268,9 @@ export async function checkReviewGuidance(
           await callAsyncMethod(harness, "signal", reviewId, release, "review", null, ctx),
           "delivered",
         );
+        const queuedText = guidance
+          .map((prompt) => actorInputText(host, prompt, "parent", rootId))
+          .join("\n---\n");
         if (scenario === "without tools") {
           await pollUntil(() => received !== undefined, "guidance after the final boundary", 5_000);
           assert.equal(received?.endsWith(queuedText), true, received);
@@ -276,9 +282,10 @@ export async function checkReviewGuidance(
         await pollUntil(() => received !== undefined, "first post-tool request", 5_000);
         assert.equal(otherAfterToolsRan, keep);
         assert.equal(
-          keep ? resumedPrompt?.endsWith(kept) : resumedPrompt === decision,
-          true,
           resumedPrompt,
+          keep
+            ? actorInputText(host, `Intercom from ${rootId}: ${kept}`, "parent", rootId)
+            : actorInputText(host, decision, "extension"),
         );
         assert.equal(received?.endsWith(queuedText), true, received);
         const activeInputs = assertArray(

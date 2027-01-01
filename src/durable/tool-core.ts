@@ -1,5 +1,6 @@
 import type { Static } from "@earendil-works/pi-schema";
 import { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
+import type { MessageOrigin } from "../shared/message-origin.ts";
 import { humanLabel, type SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   buildChildSync,
@@ -582,6 +583,7 @@ export type RouteRequest = {
   readonly taskId: number;
   readonly at: number;
   readonly content: string;
+  readonly origin: MessageOrigin;
   readonly args?: Resume;
   readonly fromChild?: boolean;
   readonly sibling?: true;
@@ -603,7 +605,7 @@ export async function restart(
   tx: Tx,
   group: Group,
   run: Run,
-  { taskId, at, content: prompt, args }: RouteRequest,
+  { taskId, at, content: prompt, origin, args }: RouteRequest,
 ): Promise<ToolExecutionResult | SyncedResult> {
   const { conversationId, anchorId } = run;
   const member = (await tx.doc(engine.docs.member, conversationId)).child;
@@ -639,6 +641,7 @@ export async function restart(
       anchorId,
       startedAt: at,
       prompt,
+      origin,
       message: args === undefined,
       ...(args === undefined ? { sendTaskId: taskId } : {}),
       ...(args?.placement === undefined ? {} : { placement: args.placement }),
