@@ -245,17 +245,19 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
       const input = "Existing owner input.";
       const requests: { seen: boolean; input: boolean }[] = [];
       const starts: string[] = [];
+      let steeredBeforeRequest: unknown[] = [];
       let id = "";
-      const { session, faux, finish, inspect, sessionManager } =
+      const { session, faux, pi, finish, inspect, sessionManager } =
         await createAttachedDeliverySession(subtest, {
           settings,
-          configure(pi) {
-            agents(pi);
-            pi.on("before_agent_start", ({ messageType }) => {
+          configure(ext) {
+            agents(ext);
+            ext.on("before_agent_start", ({ messageType }) => {
               starts.push(messageType);
             });
           },
         });
+      const sends = subtest.mock.method(pi, "sendMessage");
       if (mode === "pre-prompt") {
         session.setAutoCompactionEnabled(false);
         faux.setResponses([fauxAssistantMessage("Seeded.")]);
@@ -263,6 +265,11 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
         session.setAutoCompactionEnabled(true);
       }
       const capture = ({ messages }: TranscriptContext) => {
+        if (requests.length === 0) {
+          steeredBeforeRequest = sends.mock.calls.flatMap(({ arguments: [message, options] }) =>
+            options?.deliverAs === "steer" ? [record(message.details)["id"]] : [],
+          );
+        }
         const body = JSON.stringify(messages);
         requests.push({ seen: body.includes(output), input: body.includes(input) });
         return fauxAssistantMessage("Finished.");
@@ -289,6 +296,7 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
       if (mode === "post-run steer") {
         assert.ok(requests.length <= 2);
         assert.equal(requests[0]?.input, true, "the original steer keeps priority");
+        assert.deepEqual(steeredBeforeRequest, [id], "the report was submitted before dispatch");
       } else {
         assert.equal(requests.length, 1);
       }
