@@ -1,4 +1,4 @@
-import { addAbortListener } from "node:events";
+import { once } from "node:events";
 import { basename, dirname, join, resolve as absolute } from "node:path";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import { asError, nonNegativeInteger } from "../validation.ts";
@@ -319,26 +319,22 @@ export class ClientStandby {
     timeoutError: () => Error,
   ): Promise<number> {
     const deadline = performance.now() + timeout;
+    const budget = AbortSignal.timeout(timeout);
+    const abort = signal === undefined ? budget : AbortSignal.any([signal, budget]);
     let remaining = timeout;
     while (this.fencing) {
       const released = this.active?.released.signal;
-      if (!released) {
+      if (!released || released.aborted) {
         break;
       }
-      signal?.throwIfAborted();
-      let cleanup: (() => void) | undefined;
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(timeoutError()), remaining);
-        timer.unref();
-        const abort = signal && addAbortListener(signal, () => reject(asError(signal.reason)));
-        const resume = addAbortListener(released, () => resolve());
-        // Remove listeners even if an individual operation cancels while the fence survives.
-        cleanup = () => {
-          clearTimeout(timer);
-          abort?.[Symbol.dispose]();
-          resume[Symbol.dispose]();
-        };
-      }).finally(() => cleanup?.());
+      try {
+        await once(released, "abort", { signal: abort });
+      } catch (error) {
+        if (!abort.aborted) {
+          throw error;
+        }
+        throw abort.reason === budget.reason ? timeoutError() : asError(abort.reason);
+      }
       signal?.throwIfAborted();
       remaining = Math.ceil(deadline - performance.now());
       if (remaining <= 0) {
