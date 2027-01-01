@@ -152,9 +152,15 @@ export function projectLeads(
   return rows;
 }
 
-function published(info: SessionInfo, msg: UnknownRecord): ActiveLead | undefined {
+export function publishedProjectLead(
+  info: SessionInfo,
+  msg: UnknownRecord,
+): ActiveLead | undefined {
   const paths = msg["leadPaths"];
-  if (paths !== "pending" && !(isUnknownArray(paths) && paths.every(safeLabel))) {
+  if (
+    !isMain(info) ||
+    (paths !== "pending" && !(isUnknownArray(paths) && paths.every(safeLabel)))
+  ) {
     return;
   }
   const request = isLeadSignals(msg["leadSignals"]) ? msg["leadSignals"] : undefined;
@@ -177,7 +183,7 @@ export function updateProjectLead(
   const previous = peer.info;
   let lead = peer.lead;
   if (msg["leadPaths"] !== undefined) {
-    lead = published(next, msg);
+    lead = publishedProjectLead(next, msg);
   } else if (previous.projectId !== next.projectId || previous.machineKey !== next.machineKey) {
     lead = undefined;
   } else if (lead && referencesChanged(previous, next)) {

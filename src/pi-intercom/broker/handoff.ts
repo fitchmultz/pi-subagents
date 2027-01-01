@@ -157,6 +157,7 @@ export async function prepareHandoff(
           ...candidate,
           rosterRecovery: 1,
           standby: generation,
+          standbyLead: 1,
         }),
       );
       socket.once("error", (error) => {

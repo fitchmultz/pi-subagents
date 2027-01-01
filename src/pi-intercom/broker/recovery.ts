@@ -53,6 +53,9 @@ export class RecoveryRoster {
     const expected = this.expected.get(peer.info.id);
     if (expected !== undefined) {
       expected.connected = true;
+      if (peer.lead !== undefined) {
+        this.leadUpdated(peer.info.id);
+      }
     }
   }
 

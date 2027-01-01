@@ -23,6 +23,7 @@ interface StandbyOptions {
   readonly socket: Socket;
   readonly socketPath: string;
   readonly generation: string;
+  readonly leads: boolean;
   readonly peers: Iterable<ParkablePeer>;
   readonly capable: (peer: ParkablePeer) => boolean;
   readonly prepare: () => void;
@@ -177,11 +178,13 @@ export class StandbyIncumbent {
         this.release(offer);
         continue;
       }
+      const lead = this.options.leads ? offer.peer.lead : undefined;
       const frame = serializeFrame({
         type: "upgrade_standby_select",
         ticket: offer.ticket,
         info: offer.peer.info,
         hookWindow: offer.peer.messageSlots,
+        ...(lead !== undefined && { lead: 1 }),
       });
       if (frameSizeError(frame.size) !== null) {
         this.release(offer);
@@ -189,6 +192,15 @@ export class StandbyIncumbent {
       }
       offer.phase = "selected";
       writeFrame(this.options.socket, frame);
+      if (lead !== undefined) {
+        // Send the admitted presence fields by themselves to retain their original frame bound.
+        writeMessage(this.options.socket, {
+          type: "presence",
+          leadPaths: lead.paths,
+          leadSignals: lead.request,
+          ...(lead.devices.length > 0 && { leadDevices: lead.devices }),
+        });
+      }
     }
     if (this.offers.size === 0) {
       this.options.socket.destroy();

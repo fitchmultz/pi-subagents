@@ -4,6 +4,8 @@ import { normalizeSessionInfo, type SessionInfo } from "../types.ts";
 import { nonNegativeInteger, optionalLabel, safeLabel } from "../validation.ts";
 import { BROKER_DISCONNECT_TIMEOUT_MS } from "./connection.ts";
 import { writableSocket, writeMessage } from "./framing.ts";
+import type { ActiveLead } from "./parked.ts";
+import { publishedProjectLead } from "./project-leads.ts";
 import { registeredSessionInfo } from "./server-connection.ts";
 import type { SessionScope } from "./targets.ts";
 
@@ -14,6 +16,7 @@ type Register = (
   message: UnknownRecord,
   setId: (id: string) => void,
   proof: StandbyProof,
+  lead: ActiveLead | undefined,
 ) => void;
 
 interface Standby {
@@ -23,7 +26,11 @@ interface Standby {
     readonly registration: UnknownRecord;
     readonly setId: (id: string) => void;
   };
-  selected?: { readonly info: SessionInfo; readonly hookWindow: number | undefined };
+  selected?: {
+    readonly info: SessionInfo;
+    readonly hookWindow: number | undefined;
+    lead?: ActiveLead;
+  };
   cutover?: true;
 }
 
@@ -50,6 +57,7 @@ export class StandbyCandidate {
   private readonly generation: string;
   private readonly register: Register;
   private owner: Socket | undefined;
+  private leadTicket: string | undefined;
   private active = false;
   private timer: NodeJS.Timeout | undefined;
 
@@ -59,6 +67,11 @@ export class StandbyCandidate {
   }
 
   control(socket: Socket, frame: UnknownRecord): boolean {
+    if (this.leadTicket !== undefined) {
+      this.receiveLead(this.leadTicket, frame);
+      this.leadTicket = undefined;
+      return true;
+    }
     const { type, ticket } = frame;
     if (type === "upgrade_standby_ticket") {
       const info = frame["identity"];
@@ -70,25 +83,44 @@ export class StandbyCandidate {
       this.owner = socket;
       writeMessage(socket, { type: "upgrade_standby_opened" });
     } else if (type === "upgrade_standby_select" && safeLabel(ticket)) {
-      const entry = this.entries.get(ticket);
-      const { info, hookWindow } = frame;
-      const peer = normalizeSessionInfo(info);
-      if (entry === undefined) {
-        return true; // Candidate socket already closed.
-      }
-      if (
-        !peer ||
-        peer.id !== entry.identity.id ||
-        !matches(entry.identity, peer) ||
-        (hookWindow !== undefined && !nonNegativeInteger(hookWindow))
-      ) {
-        throw new Error("Invalid broker standby selection");
-      }
-      entry.selected = { info: peer, hookWindow };
+      this.select(ticket, frame);
     } else {
       return false;
     }
     return true;
+  }
+
+  private select(ticket: string, frame: UnknownRecord): void {
+    this.leadTicket = frame["lead"] === 1 ? ticket : undefined;
+    const entry = this.entries.get(ticket);
+    if (entry === undefined) {
+      return; // Candidate socket already closed.
+    }
+    const { info, hookWindow } = frame;
+    const peer = normalizeSessionInfo(info);
+    if (
+      !peer ||
+      peer.id !== entry.identity.id ||
+      !matches(entry.identity, peer) ||
+      (hookWindow !== undefined && !nonNegativeInteger(hookWindow))
+    ) {
+      throw new Error("Invalid broker standby selection");
+    }
+    entry.selected = { info: peer, hookWindow };
+  }
+
+  private receiveLead(ticket: string, frame: UnknownRecord): void {
+    if (frame["type"] !== "presence") {
+      throw new Error("Expected broker standby lead presence");
+    }
+    const selection = this.entries.get(ticket)?.selected;
+    if (selection !== undefined) {
+      const lead = publishedProjectLead(selection.info, frame);
+      if (lead === undefined) {
+        throw new Error("Invalid broker standby lead presence");
+      }
+      selection.lead = lead;
+    }
   }
 
   receive(socket: Socket, frame: UnknownRecord, setId: (id: string) => void): boolean {
@@ -198,6 +230,7 @@ export class StandbyCandidate {
           },
           attached.setId,
           { ticket, generation: this.generation },
+          selected.lead,
         );
       } catch (error) {
         attached.socket.destroy(error instanceof Error ? error : undefined);

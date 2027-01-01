@@ -105,9 +105,10 @@ class IntercomBroker {
   private readonly sockets = new Set<net.Socket>();
   private readonly deferred = new Map<net.Socket, () => void>();
   private readonly standbyCapable = new WeakSet<net.Socket>();
-  private readonly standby = new StandbyCandidate(this.generation, (socket, msg, setId, proof) => {
-    this.register(socket, msg, setId, proof);
-  });
+  private readonly standby = new StandbyCandidate(
+    this.generation,
+    (socket, msg, setId, proof, lead) => this.register(socket, msg, setId, proof, lead),
+  );
   private control: UpgradeControl | undefined;
   private replacing = false;
   private serving = false;
@@ -271,7 +272,7 @@ class IntercomBroker {
     const pid = upgradeCandidatePid(msg);
     const recovery = msg["rosterRecovery"] === 1 ? this.recovery : undefined;
     const prepare = (): void => this.freezeUpgrade(socket, recovery);
-    const standby = this.openStandby(socket, pid, msg["standby"], prepare);
+    const standby = this.openStandby(socket, pid, msg, prepare);
     this.control = {
       socket,
       pid,
@@ -307,9 +308,10 @@ class IntercomBroker {
   private openStandby(
     socket: net.Socket,
     pid: number,
-    generation: unknown,
+    msg: UnknownRecord,
     prepare: () => void,
   ): StandbyIncumbent | undefined {
+    const generation = msg["standby"];
     if (!safeLabel(generation)) {
       return;
     }
@@ -317,6 +319,7 @@ class IntercomBroker {
       socket,
       socketPath: candidatePaths(PID_PATH, pid).socketPath,
       generation,
+      leads: msg["standbyLead"] === 1,
       peers: this.sessions.values(),
       capable: (peer) =>
         reachable(peer) && this.standbyCapable.has(peer.socket) && this.recovery.eligible(peer),
@@ -552,6 +555,7 @@ class IntercomBroker {
     msg: UnknownRecord,
     setId: (id: string) => void,
     standby?: StandbyProof,
+    restoredLead?: ParkablePeer["lead"],
   ): void {
     this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg);
@@ -567,7 +571,7 @@ class IntercomBroker {
     const peer: ParkablePeer = {
       socket,
       info,
-      lead: resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined,
+      lead: restoredLead ?? this.resumedLead(resumed, info),
       lastMessages: msg["lastMessages"] === true,
       ...(slots === undefined ? {} : { messageSlots: slots }),
       ...this.parking.features(msg),
@@ -604,10 +608,14 @@ class IntercomBroker {
       standby,
     });
     this.parking.registered(id, resumed);
-    if (resumed?.lead) {
+    if ((peer.lead ?? resumed?.lead) !== undefined) {
       this.deviceLeads.changed();
     }
     this.scheduleOrphanSweep();
+  }
+
+  private resumedLead(resumed: ParkablePeer | undefined, info: SessionInfo): ParkablePeer["lead"] {
+    return resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined;
   }
 
   private assertStandbyClaim(id: unknown, standby: StandbyProof | undefined): void {
