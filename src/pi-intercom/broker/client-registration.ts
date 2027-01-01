@@ -42,13 +42,18 @@ export function parseRegistration(msg: UnknownRecord): Registration {
   };
 }
 
+export interface RegistrationFrame extends UnknownRecord {
+  readonly type: "register";
+  readonly session: Omit<SessionInfo, "id">;
+}
+
 export function registrationFrame(
   session: Omit<SessionInfo, "id">,
   requestedId: string | undefined,
   lastReader: boolean,
   hookWindow: number | undefined,
   wake: ReturnType<WakeMessages["registration"]>,
-): UnknownRecord {
+): RegistrationFrame {
   const {
     activeSubagents: _activeSubagents,
     activeBackgroundJobs: _activeBackgroundJobs,

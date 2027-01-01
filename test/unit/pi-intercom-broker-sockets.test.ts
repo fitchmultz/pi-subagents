@@ -6,6 +6,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { lastRequest, LastMessageRequests } from "../../src/pi-intercom/broker/client-last.ts";
+import { registrationFrame } from "../../src/pi-intercom/broker/client-registration.ts";
 import { BrokerConnection, PendingRequests } from "../../src/pi-intercom/broker/connection.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
@@ -278,7 +279,10 @@ nodeTest("intentional connection close absorbs late socket errors", async (t) =>
     error: (error) => errors.push(error),
     closed: (error, expected) => closed.push({ message: error.message, expected }),
   });
-  const registration = connection.start({ type: "register" }, 1000);
+  const registration = connection.start(
+    registrationFrame({ cwd: ".", model: "fixture" }, undefined, false, undefined, {}),
+    1000,
+  );
   connection.confirmRegistration();
   assert.equal(await registration, "registered");
   const closing = connection.disconnect();
