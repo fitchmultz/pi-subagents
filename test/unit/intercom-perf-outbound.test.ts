@@ -242,6 +242,7 @@ nodeDescribe("Intercom outbound routing performance", () => {
   nodeIt("broker reports case-insensitive ID collisions until one peer disconnects", async (t) => {
     await startIsolatedBroker(t);
     const caller = new IntercomClient();
+    const left = once(caller, "session_left", { signal: t.signal });
     const upper = new IntercomClient();
     const lower = new IntercomClient();
     for (const client of [caller, upper, lower]) {
@@ -262,7 +263,8 @@ nodeDescribe("Intercom outbound routing performance", () => {
       );
     }
 
-    await Promise.all([once(caller, "session_left", { signal: t.signal }), upper.disconnect()]);
+    await upper.disconnect();
+    assert.deepEqual(await left, ["Test1234"]);
 
     const uniqueRows = await caller.listSessions("test1234");
     assert.equal(uniqueRows.length, 1);

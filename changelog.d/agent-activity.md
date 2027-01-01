@@ -1,0 +1,4 @@
+- The agent strip shows live work and clears when it finishes. Find failed, interrupted, or unreadable runs under **Issues** in `/agents`.
+- `/agents` opens on live work when available, keeps your selection as history loads, and labels totals across all runs. Narrow terminals show more of the message and less repeated routing information. Expand an Intercom card to see the full details.
+- The Pi and standalone viewers load saved runs in batches without waiting for a timer between batches or rereading every run directory to update usage.
+- Intercom skips departure notifications for clients that do not use them.

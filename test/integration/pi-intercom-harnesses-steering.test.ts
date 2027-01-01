@@ -354,15 +354,15 @@ nodeTest("Claude pins cannot splice replies across a recreated peer", async (t) 
   deferCleanup(t, () => first.close());
   await first.ensureConnected();
   const reader = new IntercomClient();
+  const left = once(reader, "session_left");
   deferCleanup(t, () => reader.disconnect());
   await reader.connect({ cwd, model: "fixture" }, "pin-reader");
   first.recordCompletedReply("old answer");
   const page = await reader.last(first.peerId, { limit: 3 });
   assert.ok(!("error" in page) && page.entryId !== null && page.nextOffset !== undefined);
   assert.equal(page.text, "old");
-  const left = once(reader, "session_left");
   await first.close();
-  await left;
+  assert.deepEqual(await left, [first.peerId]);
   const second = makePeer();
   deferCleanup(t, () => second.close());
   second.recordCompletedReply("new response");

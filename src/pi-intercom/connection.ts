@@ -466,7 +466,6 @@ export class IntercomConnection {
     const next = new Client({
       sendTimeoutMs: this.config.sendTimeoutMs,
       listTimeoutMs: this.config.listTimeoutMs,
-      sessionLeft: false,
     });
     this.client = next;
     next.on("last_request", (request: LastRequest) => {

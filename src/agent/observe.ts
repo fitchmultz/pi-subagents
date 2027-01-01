@@ -52,6 +52,7 @@ export class Observer {
       },
       onError: () => {
         this.widget();
+        this.screen?.refresh();
       },
       onActivity: () => {
         this.widget();
@@ -80,16 +81,12 @@ export class Observer {
     return this.store.needsRefresh;
   }
 
-  get hasPendingBatch(): boolean {
-    return this.store.hasPendingBatch;
-  }
-
   scan(trigger?: ScanTrigger): void {
     this.store.scan(trigger);
   }
 
-  recoverActivity(): void {
-    this.store.recoverActivity();
+  recoverActivity(inventoryChanged: boolean): void {
+    this.store.recoverActivity(inventoryChanged);
   }
 
   private widget(): void {
@@ -104,23 +101,14 @@ export class Observer {
     if (this.store.disposed) {
       return;
     }
-    const rows = this.store.strip();
-    if (rows.length === 0 && this.store.ready) {
+    const snapshot = this.store.strip();
+    if (snapshot.activeCount === 0 && snapshot.liveness === "ready") {
       if (this.widgetCache) {
         ctx.ui.setWidget(STATUS_KEY, undefined);
       }
       this.widgetCache = undefined;
       return;
     }
-    const visible = rows.slice(0, 4);
-    const more = rows.length - visible.length;
-    const snapshot = {
-      status: this.store.status(),
-      attention: this.store.hasAttention,
-      rows: visible,
-      more,
-      error: this.store.error(),
-    };
     const signature = JSON.stringify(snapshot);
     if (signature === this.widgetCache?.signature) {
       return;
@@ -135,6 +123,7 @@ export class Observer {
       (tui, theme) => {
         const content = new Container();
         let shown: WidgetSnapshot = snapshot;
+        let renderedWidth: number | undefined;
         const open = (id: string) => {
           if (this.store.disposed) {
             return;
@@ -143,22 +132,27 @@ export class Observer {
             ctx.ui.notify(errorText(error), "error");
           });
         };
-        const build = () => {
-          populateStrip(content, theme, shown, open);
+        const invalidate = () => {
+          renderedWidth = undefined;
         };
-        build();
         this.widgetCache = {
           signature,
           render: (next) => {
             shown = next;
-            build();
+            invalidate();
             tui.requestRender();
           },
         };
         return {
-          render: (width) => content.render(width),
+          render: (width) => {
+            if (width !== renderedWidth) {
+              populateStrip(content, theme, shown, width, open);
+              renderedWidth = width;
+            }
+            return content.render(width);
+          },
           handleMouse: (event) => content.handleMouse(event),
-          invalidate: build,
+          invalidate,
         };
       },
       { placement: "aboveEditor" },
@@ -171,13 +165,25 @@ export class Observer {
       return;
     }
     const { ObserverScreen } = await this.loadScreen();
+    const selected = args.trim();
+    const previous = this.screen;
+    const trigger = this.store.checking() ? "continue" : "invalidate";
+    if (selected === "" && !this.store.disposed) {
+      // Pick the default tab from the first fresh batch, without waiting on the history backlog.
+      await this.store.scanNow(trigger);
+      if (this.screen !== undefined && this.screen !== previous) {
+        return;
+      }
+    }
     if (ctx.sessionManager.getSessionId() !== this.owner || this.store.disposed) {
       return;
     }
     this.screen?.close();
     this.store.setActivityLimit(32);
     this.store.setUsageTracking(true);
-    this.scan();
+    if (selected !== "") {
+      this.scan(trigger);
+    }
     let ownedHandle: ScreenHandle | undefined;
     let disposeOwned: (() => void) | undefined;
     try {
@@ -190,17 +196,18 @@ export class Observer {
               totalCount: () => this.store.totalCount(),
               usageSummary: () => this.store.usageSummary(),
               checking: () => this.store.checking(),
+              inventoryFailed: () => this.store.inventoryFailed,
               row: (id) => this.store.row(id),
-              status: () => this.store.status(),
               error: () => this.store.error(),
               watch: (id) => this.store.watch(id),
+              requestRow: (id) => this.store.requestRow(id),
               details: (id) => this.store.details(id),
             },
             tui,
             theme,
             keys,
             done: () => done(true),
-            selected: args.trim(),
+            selected,
             hideThinking: SettingsManager.create(
               ctx.cwd,
               this.agentDir ?? resolveAgentDir(ctx),

@@ -60,6 +60,141 @@ function publishCacheRun(options: {
   return launch;
 }
 
+for (const mode of [
+  "default",
+  "id",
+  "name after inventory recovery",
+  "explicit history",
+] as const) {
+  nodeTest(
+    `cold native observer resolves selection beyond the first batch (${mode})`,
+    async (t) => {
+      const liveId = "zz-cold-actor";
+      const liveName = "cold-live-child";
+      const identity = { ...ownIdentity(), token: liveId };
+      const {
+        base: inventoryBase,
+        terminal,
+        shown,
+        reconcile,
+        sendCommand,
+      } = await createObserveTuiSession(t, {
+        prefix: "observer-cold-",
+        providerName: "observe-cold",
+        observerMode: "manual",
+        initialScan: false,
+        prepare: ({ root, base, owner }) => {
+          for (let index = 0; index < 100; index++) {
+            const archive = publishCacheRun({
+              root,
+              base,
+              owner,
+              identity,
+              id: `archive-${index}`,
+              complete: true,
+            });
+            if (index < 2) {
+              sdk.SessionManager.open(archive.sessionFile).appendMessage({
+                role: "user",
+                content: `COLD_ARCHIVE_JOURNAL_${index}`,
+                timestamp: 1,
+              });
+            }
+          }
+          const live = publishCacheRun({
+            root,
+            base,
+            owner,
+            identity,
+            id: liveId,
+            complete: false,
+          });
+          write(path.join(base, liveId, "launch.json"), { ...live, name: liveName });
+          sdk.SessionManager.open(live.sessionFile).appendMessage({
+            role: "user",
+            content: "COLD_LIVE_JOURNAL",
+            timestamp: 1,
+          });
+        },
+      });
+      // Hold only the queued batches. The real TUI, saved journals, and liveness checks still run.
+      t.mock.timers.enable({ apis: ["setImmediate"] });
+      let opened: Promise<void>;
+      if (mode === "name after inventory recovery") {
+        const movedBase = `${inventoryBase}-cold`;
+        fs.renameSync(inventoryBase, movedBase);
+        try {
+          fs.writeFileSync(inventoryBase, "not a directory");
+          opened = sendCommand(`/agents ${liveName}`);
+          await until(
+            () => shown().includes("ENOTDIR"),
+            "cold inventory reports its real error",
+            shown,
+          );
+          assert.doesNotMatch(shown(), /Completed · end of transcript/u);
+        } finally {
+          fs.rmSync(inventoryBase, { force: true });
+          fs.renameSync(movedBase, inventoryBase);
+        }
+        reconcile();
+      } else {
+        opened = sendCommand(mode === "id" ? `/agents ${liveId}` : "/agents");
+      }
+      await until(() => shown().includes("All 101"), "cold workbench mounts", shown);
+      if (mode === "explicit history") {
+        terminal.send("3");
+        await until(
+          () => shown().includes("COLD_ARCHIVE_JOURNAL_0"),
+          "explicit All opens archive",
+          shown,
+        );
+        terminal.send("\x1b[B");
+        await until(
+          () => shown().includes("COLD_ARCHIVE_JOURNAL_1"),
+          "keyboard selects another archived run",
+          shown,
+        );
+      } else {
+        assert.doesNotMatch(shown(), /COLD_ARCHIVE_JOURNAL/u);
+      }
+      if (mode === "id" || mode === "name after inventory recovery") {
+        await until(
+          () => shown().includes("COLD_LIVE_JOURNAL") && shown().includes("Following live"),
+          "requested journal opens without running the queued history batches",
+          shown,
+        );
+      }
+      assert.match(shown(), /checking…/u, "the archive is still incomplete");
+      await until(
+        () => {
+          t.mock.timers.tick(0);
+          return shown().includes("Active 1") && !shown().includes("checking…");
+        },
+        "remaining history batches and live child finish publishing",
+        shown,
+        4_000,
+      );
+      if (mode === "explicit history") {
+        assert.match(shown(), /◉ All 101/u);
+        assert.match(
+          shown(),
+          /COLD_ARCHIVE_JOURNAL_1/u,
+          "hydration preserves the selected reading",
+        );
+      } else {
+        assert.match(shown(), /◉ Active 1/u, "a cold live child is selected on Active");
+        await until(
+          () => shown().includes("COLD_LIVE_JOURNAL") && shown().includes("Following live"),
+          "live journal is open",
+          shown,
+        );
+      }
+      terminal.send("\x1b");
+      await opened;
+    },
+  );
+}
+
 nodeTest(
   "native observer caches completed metadata, probes each active root once per tick, strips only active work and resolves ambiguity beyond its row cache",
   { timeout: 30000 },
@@ -152,6 +287,7 @@ nodeTest(
         });
       },
       beforeInit: () => {
+        t.mock.timers.enable({ apis: ["setImmediate"] });
         opens = createOpenSpy();
         probes = createKillSpy();
         scans = createReaddirSpy();
@@ -188,7 +324,7 @@ nodeTest(
     assertDefined(ui);
 
     await until(
-      () => terminal.text().includes("Agents: 0+ active (checking…) · 122 runs"),
+      () => terminal.text().includes("Agents: checking live runs… · /agents"),
       "incomplete native inventory qualifies the active count naturally",
     );
     terminal.clear();
@@ -209,15 +345,19 @@ nodeTest(
     );
     assert.doesNotMatch(shown(), /No active child runs|No saved child runs/);
     terminal.send("3");
-    reconcile();
     await until(
-      () =>
-        shown().includes("Active 2") &&
-        shown().includes("All 122") &&
-        !shown().includes("checking…"),
+      () => {
+        t.mock.timers.tick(0);
+        return (
+          shown().includes("Active 2") &&
+          shown().includes("All 122") &&
+          !shown().includes("checking…")
+        );
+      },
       "initial owner metadata scan has completed",
       shown,
     );
+    t.mock.timers.reset();
     await until(
       () =>
         shown().includes("stopped-history") &&
@@ -250,10 +390,10 @@ nodeTest(
     assert.doesNotMatch(shown(), /stopped-history/, "stopped history stays out of the strip");
     assert.doesNotMatch(shown(), /completed-\d/, "completed rows stay out of the widget");
 
-    const status = "Agents: 2 active · 122 runs · /agents";
+    const status = "Agents: 2 active · /agents";
     for (const name of ["light", "dark"]) {
       assert.equal(ui.setTheme(name).success, true);
-      const accent = ui.getTheme(name)?.fg("accent", status);
+      const accent = ui.getTheme(name)?.fg("muted", status);
       assertDefined(accent);
       await until(
         () => screen.getScreenLines().some((line) => line.includes(accent)),
@@ -295,6 +435,7 @@ nodeTest(
     assert.equal(identityProbes(), 1, "one actual PID liveness probe per active root per tick");
 
     write(path.join(base, firstId, "successor.json"), { id: secondId });
+    terminal.setSize(67, 29);
     resetSpies();
     reconcile();
     await until(scanned, "owner processes the published A-to-B successor on the next scan");
@@ -306,12 +447,13 @@ nodeTest(
     );
     await until(
       () =>
-        shown().includes("Agents: 1 active · Attention 1 · 122 runs") &&
+        shown().includes("Agents: 1 active · /agents") &&
         shown().includes("● active-second · persistent · 2h 5m elapsed · running"),
-      "the native strip flags the interrupted predecessor without listing it as active",
+      "the native strip shows live work without carrying historical failures or totals",
       shown,
     );
-    assert.doesNotMatch(shown(), /active-first|stopped-history/, "strip lists active work only");
+    assert.doesNotMatch(shown(), /Attention|Issues|122 runs|active-first|stopped-history/u);
+    terminal.setSize(100, 32);
 
     terminal.click(screen, "● active-second");
     await until(
@@ -325,10 +467,10 @@ nodeTest(
     terminal.send("2");
     await until(
       () =>
-        shown().includes("◉ Attention 1") &&
+        shown().includes("◉ Issues 1") &&
         shown().includes("active-first") &&
         shown().includes("interrupted"),
-      "Attention surfaces the interrupted predecessor while its successor runs",
+      "Issues surfaces the interrupted predecessor while its successor runs",
       shown,
     );
     terminal.send("3");
@@ -339,6 +481,32 @@ nodeTest(
     );
     terminal.send("\x1b");
     await until(() => !shown().includes("Agents · read-only"), "workbench closes", shown);
+
+    const movedBase = `${base}-moved`;
+    fs.renameSync(base, movedBase);
+    try {
+      fs.writeFileSync(base, "not a directory");
+      reconcile();
+      await until(
+        () => shown().includes("Agents: live status unavailable · /agents"),
+        "a failed inventory scan does not advertise previously live names",
+        shown,
+      );
+      assert.doesNotMatch(shown(), /active-second/);
+      const unreadableInventory = sendCommand("/agents");
+      await until(() => shown().includes("ENOTDIR"), "the workbench retains the scan error", shown);
+      terminal.send("\x1b");
+      await unreadableInventory;
+    } finally {
+      fs.rmSync(base, { force: true });
+      fs.renameSync(movedBase, base);
+    }
+    reconcile();
+    await until(
+      () => shown().includes("Agents: 1 active · /agents"),
+      "the live strip recovers after inventory becomes readable",
+      shown,
+    );
 
     write(path.join(base, secondId, "result.json"), {
       id: secondId,
@@ -386,13 +554,13 @@ nodeTest(
     await until(
       () =>
         shown().includes("Active 0") &&
-        shown().includes("Attention 0") &&
+        shown().includes("Issues 0") &&
         shown().includes("◉ All 122"),
-      "the workbench opens on All when nothing is active or needs attention",
+      "the workbench opens on All when nothing is active",
       shown,
     );
     terminal.send("2");
-    await until(() => shown().includes("◉ Attention 0"), "Attention is empty", shown);
+    await until(() => shown().includes("◉ Issues 0"), "Issues is empty", shown);
     terminal.send("3");
     await until(() => shown().includes("◉ All 122"), "All returns to settled history", shown);
     terminal.send("g");
@@ -419,11 +587,36 @@ nodeTest(
     });
     reconcile();
     await until(
-      () =>
-        shown().includes("○ foreign-owner · unavailable") && shown().includes("inventory error"),
+      () => shown().includes("Agents: live status unavailable · /agents"),
       "an unreadable run keeps uncertainty in the zero-active strip",
       shown,
     );
+    assert.doesNotMatch(shown(), /foreign-owner|unavailable runs/u);
+    terminal.setSize(46, 18);
+    await until(() => session.lines().length === 18, "resize the uncertain live strip", shown);
+    terminal.click(screen, "/agents", "Agents: live status unavailable");
+    await until(
+      () => shown().includes("◉ All 123") && shown().includes("Issues 1"),
+      "uncertainty opens history without steering to the unavailable row",
+      shown,
+    );
+    terminal.click(screen, "Issues 1");
+    await until(
+      () =>
+        shown().includes("◉ Issues 1") &&
+        shown().includes("Active 0") &&
+        shown().includes("Unavailable (1)") &&
+        shown().includes("foreign-owner"),
+      "unavailable remains clickable and distinguishable from live work in Issues",
+      shown,
+    );
+    terminal.send("\x1b");
+    await until(
+      () => shown().includes("Agents: live status unavailable"),
+      "return to the strip",
+      shown,
+    );
+    terminal.setSize(100, 32);
     fs.rmSync(unreadable, { recursive: true });
     reconcile();
     await until(() => !shown().includes("Agents:"), "resolved uncertainty clears the strip", shown);

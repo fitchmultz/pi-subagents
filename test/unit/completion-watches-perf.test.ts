@@ -435,19 +435,22 @@ nodeTest(
     const tracked = t.mock.method(fs, "watch");
     syncBuiltinMock(t, tracked.mock);
     t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+    const firstBatch = Promise.withResolvers<undefined>();
     const coordinator = new CompletionCoordinator(
       native.pi,
       new BackgroundReporter(() => undefined),
-      async () => (binding, changed) => new Observer(binding.context, binding.base, changed),
+      async () => (binding, changed) =>
+        new Observer(binding.context, binding.base, () => {
+          changed();
+          firstBatch.resolve(undefined);
+        }),
     );
     t.after(() => coordinator.close());
     coordinator.start({ base, agentDir: root, host: undefined, owner, context });
     coordinator.scan();
-    const observer = await coordinator.getObserver();
-    assert.ok(observer);
-    await t.waitFor(() => assert.deepEqual(counts.at(-1), { activeCount: 2 }), { interval: 5 });
-    await flushImmediates();
-    assert.equal(observer.hasPendingBatch, true);
+    assert.ok(await coordinator.getObserver());
+    await firstBatch.promise;
+    assert.deepEqual(counts.at(-1), { activeCount: 2 });
     assert.ok(tracked.mock.calls.length > 0);
     for (const { result } of tracked.mock.calls) {
       result?.removeAllListeners("change");

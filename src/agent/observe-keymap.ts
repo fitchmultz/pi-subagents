@@ -5,15 +5,13 @@ import { decodePrintableKey, matchesKey } from "./observe-layout.ts";
 import type { RosterList } from "./observe-list.ts";
 import {
   filterAndGroupRows,
-  isActiveRow,
-  isAttentionRow,
   type ObserverFilter,
   type ObserverGroup,
   type ObserverRow,
 } from "./observe-model.ts";
 import type { Reading } from "./observe-reading.ts";
 
-export interface AttentionJumpPlan {
+export interface IssueJumpPlan {
   readonly nextId: string;
   readonly switchTab: ObserverFilter | undefined;
   readonly clearSearch: boolean;
@@ -41,7 +39,7 @@ export type GlobalIntent =
       readonly kind: "toggle-zoom";
       readonly preferred?: "zoom-roster" | "zoom-inspector";
     }
-  | { readonly scope: "global"; readonly kind: "jump-attention" };
+  | { readonly scope: "global"; readonly kind: "jump-issue" };
 
 export type RosterIntent =
   | { readonly scope: "roster"; readonly kind: "cycle-child"; readonly delta: -1 | 1 }
@@ -65,15 +63,15 @@ export type DetailsIntent =
 
 export type ScreenIntent = GlobalIntent | RosterIntent | InspectorIntent | DetailsIntent;
 
-export const FILTER_CYCLE: readonly ObserverFilter[] = ["active", "attention", "all"];
+export const FILTER_CYCLE: readonly ObserverFilter[] = ["active", "issues", "all"];
 
 const PRINTABLE_INTENTS: Readonly<Record<string, ScreenIntent>> = {
   z: { scope: "global", kind: "toggle-zoom" },
   "[": { scope: "roster", kind: "cycle-child", delta: -1 },
   "]": { scope: "roster", kind: "cycle-child", delta: 1 },
-  a: { scope: "global", kind: "jump-attention" },
+  a: { scope: "global", kind: "jump-issue" },
   "1": { scope: "global", kind: "set-filter", tab: "active" },
-  "2": { scope: "global", kind: "set-filter", tab: "attention" },
+  "2": { scope: "global", kind: "set-filter", tab: "issues" },
   "3": { scope: "global", kind: "set-filter", tab: "all" },
 };
 
@@ -187,10 +185,7 @@ export function cacheLru<T>(cache: Map<string, T>, id: string, value: T, maxSize
 }
 
 export function chooseInitialTab(rows: readonly ObserverRow[]): ObserverFilter {
-  if (rows.some(isActiveRow)) {
-    return "active";
-  }
-  return rows.some(isAttentionRow) ? "attention" : "all";
+  return rows.some((row) => row.live) ? "active" : "all";
 }
 
 export function nextMovedId(
@@ -226,42 +221,39 @@ export function nextCycleId(options: {
   return orderedIds[(baseIndex + delta + orderedIds.length) % orderedIds.length];
 }
 
-export function planAttentionJump(options: {
+export function planIssueJump(options: {
   readonly rows: readonly ObserverRow[];
   readonly visibleOrderedIds: readonly string[];
   readonly currentId: string;
   readonly currentTab: ObserverFilter;
   readonly now: number;
-}): AttentionJumpPlan | undefined {
-  const attentionIds = filterAndGroupRows({
+}): IssueJumpPlan | undefined {
+  const issueIds = filterAndGroupRows({
     rows: options.rows,
-    tab: "attention",
+    tab: "issues",
     pinnedSettledIds: new Set(),
     query: "",
     now: options.now,
   }).flatMap((group) => group.rows.map((row) => row.id));
-  if (attentionIds.length === 0) {
+  if (issueIds.length === 0) {
     return undefined;
   }
-  const nextId = attentionIds[(attentionIds.indexOf(options.currentId) + 1) % attentionIds.length];
+  const nextId = issueIds[(issueIds.indexOf(options.currentId) + 1) % issueIds.length];
   if (nextId === undefined) {
     return undefined;
   }
   if (options.visibleOrderedIds.includes(nextId)) {
     return { nextId, switchTab: undefined, clearSearch: false };
   }
-  const nextRow = options.rows.find((row) => row.id === nextId);
-  const targetTab: ObserverFilter =
-    nextRow !== undefined && isActiveRow(nextRow) ? "active" : "attention";
   return {
     nextId,
-    switchTab: targetTab === options.currentTab ? undefined : targetTab,
+    switchTab: options.currentTab === "issues" ? undefined : "issues",
     clearSearch: true,
   };
 }
 
 export function buildObservedSignature(options: {
-  readonly statusText: string;
+  readonly totalCount: number;
   readonly usageSummary?: string | undefined;
   readonly checking: boolean;
   readonly storeError: string;
@@ -276,7 +268,7 @@ export function buildObservedSignature(options: {
 }): string {
   const { client } = options;
   return JSON.stringify([
-    options.statusText,
+    options.totalCount,
     options.usageSummary ?? "",
     options.checking,
     options.storeError,
@@ -285,6 +277,7 @@ export function buildObservedSignature(options: {
       row.id,
       row.name,
       row.status,
+      row.live,
       row.continuedBy,
       row.completedContinuationId,
       row.predecessorId,
@@ -584,15 +577,14 @@ export function selectTabTarget(
     : undefined;
 }
 
-export function resolveAttentionCursor(options: {
-  readonly lastAttentionTarget: string | undefined;
+export function resolveIssueCursor(options: {
+  readonly lastIssueTarget: string | undefined;
   readonly selected: string;
   readonly watchedId: string | undefined;
   readonly hasSelectionFailure: boolean;
 }): string {
   const reuseSelected =
-    (options.lastAttentionTarget !== undefined &&
-      options.selected === options.lastAttentionTarget) ||
+    (options.lastIssueTarget !== undefined && options.selected === options.lastIssueTarget) ||
     (options.hasSelectionFailure && options.selected.length > 0);
   return reuseSelected ? options.selected : (options.watchedId ?? options.selected);
 }

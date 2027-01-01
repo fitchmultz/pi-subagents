@@ -43,10 +43,11 @@ export interface ObserverData {
   readonly totalCount?: (() => number) | undefined;
   readonly usageSummary?: (() => string) | undefined;
   readonly checking: () => boolean;
+  readonly inventoryFailed: () => boolean;
   readonly row: (id: string) => ObserverRow | undefined;
-  readonly status: () => string;
   readonly error: () => string;
   readonly watch: (id: string) => Watch;
+  readonly requestRow: (id: string) => void;
   readonly details?: ((id: string) => RunDetailsSnapshot | undefined) | undefined;
 }
 
@@ -81,6 +82,7 @@ export interface WorkbenchScreenLayout {
   readonly searchInput: Input;
   readonly storeError: string;
   readonly selectionFailure: string;
+  readonly checkingSelection: boolean;
   readonly failure: string;
   readonly selected: string;
   readonly collapsedGroups: ReadonlySet<string>;
@@ -135,11 +137,11 @@ function fallbackWatchedRow(launch: Watch["launch"], connected: boolean): Observ
 
 function emptyRosterMessage(options: {
   readonly checking: boolean;
-  readonly totalRows: number;
+  readonly storeError: string;
   readonly query: string;
   readonly tab: ObserverFilter;
 }): string {
-  if (options.checking && options.totalRows === 0) {
+  if (options.checking) {
     return "Checking saved child runs…";
   }
   const query = options.query.trim();
@@ -147,11 +149,9 @@ function emptyRosterMessage(options: {
     return `No matches for "${query}"`;
   }
   if (options.tab === "active") {
-    return "No active child runs. Press ⇧tab for Attention or All.";
+    return options.storeError !== "" ? "No confirmed active child runs." : "No active child runs.";
   }
-  return options.tab === "attention"
-    ? "No runs need attention."
-    : "No saved child runs in this session.";
+  return options.tab === "issues" ? "No run issues found." : "No saved child runs in this session.";
 }
 
 function mediumRosterHeight(bodyHeight: number): number {
@@ -166,7 +166,7 @@ function groupLineCount(
   collapsed: boolean,
   singleGroupPeek: boolean,
 ): number {
-  const skipHeader = singleGroupPeek && !collapsed && group.attention !== true;
+  const skipHeader = singleGroupPeek && !collapsed && group.showHeader !== true;
   const headerLines = skipHeader ? 0 : 1;
   return headerLines + (collapsed ? 0 : group.rows.length);
 }
@@ -176,7 +176,7 @@ function verticalRosterLines(options: WorkbenchScreenLayout, peek: boolean): num
   if (options.groups.length === 0) {
     const message = emptyRosterMessage({
       checking: options.checking,
-      totalRows: options.rows.length,
+      storeError: options.storeError,
       query: options.searchQuery,
       tab: options.filterTab,
     });
@@ -267,10 +267,14 @@ function buildInspectorPane(
   const pane = new VStack();
   const reading = options.reading;
   if (reading === undefined) {
-    pane.addChild(
-      new Text(options.theme.fg("dim", "Select a child run to inspect its transcript."), 0, 0),
-      { basis: 0, grow: 1, minSize: 1 },
-    );
+    const message = options.checkingSelection
+      ? "Checking the requested run…"
+      : "Select a child run to inspect its transcript.";
+    pane.addChild(new Text(options.theme.fg("dim", message), 0, 0), {
+      basis: 0,
+      grow: 1,
+      minSize: 1,
+    });
     return pane;
   }
   const display =
@@ -299,6 +303,7 @@ function buildInspectorPane(
       zoomed: options.layoutMode === "zoom-inspector",
       compactHeight,
       focused: options.paneFocus === "inspector",
+      duplicateName: options.rows.some((row) => row.id !== display.id && row.name === display.name),
       hasBanner: banner !== undefined,
       now: options.now,
       onToggleDetails: () => options.onIntent({ scope: "global", kind: "toggle-details" }),
@@ -462,7 +467,6 @@ export function composeWorkbenchScreen(
       counts: tabCounts(options.rows, options.totalCount),
       usageSummary: options.usageSummary,
       checking: options.checking,
-      error: options.storeError,
       searching: options.paneFocus === "search",
       searchQuery: options.searchQuery,
       searchInput: options.searchInput,
@@ -488,7 +492,7 @@ export function composeWorkbenchScreen(
     bodyHeight: resolveRosterBodyHeight(options, bodyHeight),
     emptyMessage: emptyRosterMessage({
       checking: options.checking,
-      totalRows: options.rows.length,
+      storeError: options.storeError,
       query: options.searchQuery,
       tab: options.filterTab,
     }),

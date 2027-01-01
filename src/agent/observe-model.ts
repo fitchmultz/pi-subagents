@@ -6,7 +6,7 @@ import type { JournalPrefix } from "../shared/journal-prefix.ts";
 
 export type ObserverTheme = Pick<Theme, "fg" | "bg" | "bold" | "italic" | "inverse">;
 export type ObserverBreakpoint = "narrow" | "medium" | "wide";
-export type ObserverFilter = "active" | "attention" | "all";
+export type ObserverFilter = "active" | "issues" | "all";
 export type WaitingWork = Waiting;
 
 export interface TranscriptEnd {
@@ -113,7 +113,7 @@ export interface RunDetailsSnapshot {
 export interface ObserverGroup {
   readonly key: string;
   readonly label: string;
-  readonly attention?: boolean | undefined;
+  readonly showHeader?: boolean | undefined;
   readonly rows: readonly ObserverRow[];
 }
 
@@ -127,7 +127,7 @@ export interface FilterAndGroupOptions {
 
 export interface TabCounts {
   readonly active: number;
-  readonly attention: number;
+  readonly issues: number;
   readonly all: number;
 }
 
@@ -159,16 +159,12 @@ export function breakpointOf(width: number): ObserverBreakpoint {
   return width < 120 ? "medium" : "wide";
 }
 
-export function isAttentionRow(row: ObserverRow): boolean {
+export function isIssueRow(row: ObserverRow): boolean {
   return (
     row.status === "unavailable" ||
     ((row.status === "failed" || row.status === "interrupted") &&
       row.completedContinuationId === undefined)
   );
-}
-
-export function isActiveRow(row: ObserverRow): boolean {
-  return row.live || row.status === "unavailable";
 }
 
 export function nonEmpty(value: string | undefined): string | undefined {
@@ -196,6 +192,7 @@ export function rowSearchText(row: ObserverRow): string {
     row.completedContinuationId,
     (row.waitingCount ?? 0) > 0 ? "waiting" : undefined,
     row.mode,
+    nonEmpty(joinModelId(splitModelId(row))),
     nonEmpty(formatModelLabel(row, { compact: false, forceProvider: true })),
     effectiveThinking(row),
     row.activity,
@@ -236,33 +233,21 @@ function compareSettledNewest(a: ObserverRow, b: ObserverRow): number {
   return compareNewest(a, b);
 }
 
-function unavailableFirst(a: ObserverRow, b: ObserverRow): number {
-  return Number(b.status === "unavailable") - Number(a.status === "unavailable");
-}
-
-function compareActiveAttention(a: ObserverRow, b: ObserverRow): number {
-  const tierDiff = unavailableFirst(a, b);
-  if (tierDiff !== 0) {
-    return tierDiff;
-  }
-  return a.status === "unavailable" ? a.id.localeCompare(b.id) : compareSettledNewest(a, b);
-}
-
-type ActiveBucket = "attention" | "running" | "waiting" | "finished";
+type ActiveBucket = "unavailable" | "running" | "waiting" | "finished";
 
 function classifyActiveRow(row: ObserverRow): ActiveBucket {
   if (row.status === "unavailable") {
-    return "attention";
+    return "unavailable";
   }
   if (!row.live) {
-    return isAttentionRow(row) ? "attention" : "finished";
+    return "finished";
   }
   return (row.waitingCount ?? 0) > 0 ? "waiting" : "running";
 }
 
 function groupActiveTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
   const buckets: Readonly<Record<ActiveBucket, ObserverRow[]>> = {
-    attention: [],
+    unavailable: [],
     running: [],
     waiting: [],
     finished: [],
@@ -270,32 +255,35 @@ function groupActiveTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] 
   for (const row of rows) {
     buckets[classifyActiveRow(row)].push(row);
   }
-  buckets.attention.sort(compareActiveAttention);
   buckets.running.sort(compareNewest);
   buckets.waiting.sort(compareNewest);
   buckets.finished.sort(compareSettledNewest);
   const groups: ObserverGroup[] = [];
-  if (buckets.attention.length > 0) {
-    groups.push({
-      key: "attention",
-      label: "Needs attention",
-      attention: true,
-      rows: buckets.attention,
-    });
-  }
   if (buckets.running.length > 0) {
     groups.push({ key: "running", label: "Running", rows: buckets.running });
   }
   if (buckets.waiting.length > 0) {
     groups.push({ key: "waiting", label: "Waiting", rows: buckets.waiting });
   }
+  if (buckets.unavailable.length > 0) {
+    groups.push(unavailableGroup(buckets.unavailable));
+  }
   if (buckets.finished.length > 0) {
-    groups.push({ key: "finished", label: "Finished", rows: buckets.finished });
+    groups.push({ key: "finished", label: "Finished", showHeader: true, rows: buckets.finished });
   }
   return groups;
 }
 
-function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
+function unavailableGroup(rows: readonly ObserverRow[]): ObserverGroup {
+  return {
+    key: "unavailable",
+    label: "Unavailable",
+    showHeader: true,
+    rows: rows.toSorted(compareNewest),
+  };
+}
+
+function groupIssuesTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
   const buckets: {
     readonly unavailable: ObserverRow[];
     readonly failed: ObserverRow[];
@@ -331,7 +319,7 @@ function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup
     .map((spec) => ({
       key: spec.key,
       label: spec.label,
-      attention: true,
+      showHeader: true,
       rows: spec.rows.toSorted(compareNewest),
     }));
 }
@@ -357,11 +345,6 @@ function yesterdayDateKey(now: number): string {
   date.setHours(12, 0, 0, 0);
   date.setDate(date.getDate() - 1);
   return localDateKey(date);
-}
-
-function compareAllActive(a: ObserverRow, b: ObserverRow): number {
-  const diff = unavailableFirst(a, b);
-  return diff !== 0 ? diff : compareNewest(a, b);
 }
 
 function dateBucketMeta(
@@ -395,13 +378,18 @@ function dateBucketOrder(key: string): number {
 
 function groupAllTab(rows: readonly ObserverRow[], now: number): readonly ObserverGroup[] {
   const active: ObserverRow[] = [];
+  const unavailable: ObserverRow[] = [];
   const byDate = new Map<string, { readonly label: string; readonly rows: ObserverRow[] }>();
   const todayKey = localDateKey(new Date(now));
   const yesterdayKey = yesterdayDateKey(now);
 
   for (const row of rows) {
-    if (isActiveRow(row)) {
+    if (row.live) {
       active.push(row);
+      continue;
+    }
+    if (row.status === "unavailable") {
+      unavailable.push(row);
       continue;
     }
     const bucket = dateBucketMeta(row.endedAt ?? row.createdAt, todayKey, yesterdayKey);
@@ -418,11 +406,9 @@ function groupAllTab(rows: readonly ObserverRow[], now: number): readonly Observ
     groups.push({
       key: "active",
       label: "Active",
-      ...(active.some(isAttentionRow) ? { attention: true } : {}),
-      rows: active.toSorted(compareAllActive),
+      rows: active.toSorted(compareNewest),
     });
   }
-
   const orderedDates = [...byDate.entries()].toSorted(([keyA], [keyB]) => {
     const orderDiff = dateBucketOrder(keyA) - dateBucketOrder(keyB);
     return orderDiff !== 0 ? orderDiff : keyB.localeCompare(keyA);
@@ -435,6 +421,9 @@ function groupAllTab(rows: readonly ObserverRow[], now: number): readonly Observ
       rows: bucket.rows.toSorted(compareSettledNewest),
     });
   }
+  if (unavailable.length > 0) {
+    groups.push(unavailableGroup(unavailable));
+  }
   return groups;
 }
 
@@ -445,9 +434,9 @@ function selectTabCandidates(
 ): readonly ObserverRow[] {
   switch (tab) {
     case "active":
-      return rows.filter((row) => isActiveRow(row) || pinnedSettledIds.has(row.id));
-    case "attention":
-      return rows.filter(isAttentionRow);
+      return rows.filter((row) => row.live || pinnedSettledIds.has(row.id));
+    case "issues":
+      return rows.filter(isIssueRow);
     case "all":
       return rows;
   }
@@ -460,8 +449,8 @@ export function filterAndGroupRows(options: FilterAndGroupOptions): readonly Obs
   switch (options.tab) {
     case "active":
       return groupActiveTab(matched);
-    case "attention":
-      return groupAttentionTab(matched);
+    case "issues":
+      return groupIssuesTab(matched);
     case "all":
       return groupAllTab(matched, options.now);
   }
@@ -469,18 +458,18 @@ export function filterAndGroupRows(options: FilterAndGroupOptions): readonly Obs
 
 export function tabCounts(rows: readonly ObserverRow[], totalRuns: number): TabCounts {
   let active = 0;
-  let attention = 0;
+  let issues = 0;
   for (const row of rows) {
     if (row.live) {
       active += 1;
     }
-    if (isAttentionRow(row)) {
-      attention += 1;
+    if (isIssueRow(row)) {
+      issues += 1;
     }
   }
   return {
     active,
-    attention,
+    issues,
     all: Math.max(totalRuns, rows.length),
   };
 }
@@ -499,10 +488,14 @@ export function duplicateNames(rows: readonly ObserverRow[]): ReadonlySet<string
   return duplicates;
 }
 
-function splitModelId(row: ObserverRow): {
+interface ModelId {
   readonly provider: string | undefined;
   readonly model: string | undefined;
-} {
+}
+
+const FIREWORKS_MODEL_PATH = /^accounts\/fireworks\/(?:models|routers|deployments)\/([^/]+)$/u;
+
+function splitModelId(row: ObserverRow): ModelId {
   const rawProvider = effectiveProvider(row);
   const rawModel = effectiveModel(row);
   if (rawModel === undefined) {
@@ -513,6 +506,9 @@ function splitModelId(row: ObserverRow): {
     const model = rawModel.startsWith(prefix) ? rawModel.slice(prefix.length) : rawModel;
     return { provider: rawProvider, model };
   }
+  if (FIREWORKS_MODEL_PATH.test(rawModel)) {
+    return { provider: "fireworks", model: rawModel };
+  }
   const slash = rawModel.indexOf("/");
   if (slash > 0 && slash < rawModel.length - 1) {
     return { provider: rawModel.slice(0, slash), model: rawModel.slice(slash + 1) };
@@ -520,10 +516,23 @@ function splitModelId(row: ObserverRow): {
   return { provider: undefined, model: rawModel };
 }
 
+function displayModelId(row: ObserverRow): ModelId {
+  const { provider, model } = splitModelId(row);
+  const leaf = model === undefined ? undefined : FIREWORKS_MODEL_PATH.exec(model)?.[1];
+  return { provider, model: leaf ?? model };
+}
+
+function joinModelId({ provider, model }: ModelId): string {
+  if (model === undefined) {
+    return provider ?? "";
+  }
+  return provider === undefined ? model : `${provider}/${model}`;
+}
+
 export function conflictingModels(rows: readonly ObserverRow[]): ReadonlySet<string> {
   const providersByModel = new Map<string, Set<string>>();
   for (const row of rows) {
-    const { provider, model } = splitModelId(row);
+    const { provider, model } = displayModelId(row);
     if (provider === undefined || model === undefined) {
       continue;
     }
@@ -544,14 +553,8 @@ export function conflictingModels(rows: readonly ObserverRow[]): ReadonlySet<str
 }
 
 export function formatModelLabel(row: ObserverRow, opts: FormatModelOptions): string {
-  const { provider, model } = splitModelId(row);
-  if (model === undefined) {
-    return provider ?? "";
-  }
-  if (provider === undefined) {
-    return model;
-  }
-  return !opts.compact || opts.forceProvider ? `${provider}/${model}` : model;
+  const id = displayModelId(row);
+  return opts.compact && !opts.forceProvider && id.model !== undefined ? id.model : joinModelId(id);
 }
 
 function truncateWithEllipsis(text: string, maxWidth: number): string {
@@ -607,7 +610,7 @@ function abbreviateProvider(
 
 /** Formats provider/model within `maxWidth`, abbreviating provider first so the model ID stays readable. */
 export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOptions): string {
-  const { provider, model } = splitModelId(row);
+  const { provider, model } = displayModelId(row);
   if (model === undefined) {
     return provider ?? "";
   }
@@ -629,7 +632,6 @@ export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOp
 }
 
 const THINKING_COLORS: Readonly<Record<string, ThemeColor>> = {
-  off: "thinkingOff",
   minimal: "thinkingMinimal",
   low: "thinkingLow",
   medium: "thinkingMedium",
@@ -643,7 +645,7 @@ export function formatThinkingBadge(row: ObserverRow): ThinkingBadge | undefined
     return { text: "pers", color: "accent" };
   }
   const level = effectiveThinking(row);
-  if (level === undefined) {
+  if (level === undefined || level === "off") {
     return undefined;
   }
   const color = Object.hasOwn(THINKING_COLORS, level) ? THINKING_COLORS[level] : undefined;

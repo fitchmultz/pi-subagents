@@ -172,10 +172,9 @@ await test("/agents top bar and ObserverStore surface aggregate session usage ro
       width,
       theme,
       tab: "all",
-      counts: { active: 0, attention: 0, all: 1 },
+      counts: { active: 0, issues: 0, all: 1 },
       usageSummary,
       checking: false,
-      error: "",
       searching: false,
       searchQuery: "",
       searchInput,
@@ -190,7 +189,7 @@ await test("/agents top bar and ObserverStore surface aggregate session usage ro
   };
 
   const wide = renderTopBar(120, "$5.00 · 2.0M tok");
-  assert.match(wide, /\$5\.00 · 2\.0M tok/);
+  assert.match(wide, /All runs: \$5\.00 · 2\.0M tok/);
   assert.match(wide, /\[\/\]/);
 
   // Narrow pane stays within width without overflowing or breaking tabs/search trigger.

@@ -24,8 +24,32 @@ export function hasVisibleText(text: string): boolean {
 
 // Protocol text permits line feeds, carriage returns, and tabs, but rejects other C0/C1 controls.
 const UNSAFE_TEXT_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const UNSAFE_TEXT_CONTROLS_GLOBAL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
 // Protocol labels are single-line fields and reject every C0/C1 control.
 const UNSAFE_LABEL_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
+const UNSAFE_INLINE_SPACE = /[\u0000-\u001f\u007f-\u009f\s]+/gu;
+
+export function sanitizeTerminalText(value: string): string {
+  return value
+    .replaceAll(terminalSequences, "")
+    .replaceAll("\r\n", "\n")
+    .replaceAll("\r", "\n")
+    .replaceAll("\t", "   ")
+    .replace(UNSAFE_TEXT_CONTROLS_GLOBAL, " ")
+    .toWellFormed();
+}
+
+export function sanitizeTerminalInline(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const cleaned = value
+    .replaceAll(terminalSequences, "")
+    .replace(UNSAFE_INLINE_SPACE, " ")
+    .trim()
+    .toWellFormed();
+  return cleaned === "" ? undefined : cleaned;
+}
 
 export const MAX_WORKING_ON_LENGTH = 256;
 export const LAST_MESSAGE_PAGE_LIMIT = 16_384;

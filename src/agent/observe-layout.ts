@@ -66,8 +66,9 @@ export const {
   getMarkdownTheme,
   initTheme,
   SettingsManager,
+  truncateToVisualLines,
 } = sdk;
-export const { actionText, actionHints, actionRow, packedHints } = createTuiActions(tui);
+export const { actionText, actionHints, actionRow, fitLabel, packedHints } = createTuiActions(tui);
 export const { renderLayoutFrame } = layout;
 const { getLayoutBoxesAt, getScrollViewsAt } = layout;
 const { dispatchMouseEvent } = dispatch;

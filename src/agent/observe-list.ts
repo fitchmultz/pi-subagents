@@ -11,11 +11,11 @@ import {
 import {
   conflictingModels,
   duplicateNames,
-  effectiveModel,
   effectiveProvider,
   formatAgeOrDuration,
   formatCost,
   formatModelForBudget,
+  formatModelLabel,
   formatThinkingBadge,
   statusGlyph,
   type ObserverBreakpoint,
@@ -73,21 +73,6 @@ interface Segment {
 
 function oneLine(value: string): string {
   return plainText(value, value.length).replace(/\s+/gu, " ").trim();
-}
-
-function bareModelName(row: ObserverRow): string | undefined {
-  const rawModel = effectiveModel(row);
-  if (rawModel === undefined) {
-    return undefined;
-  }
-  const rawProvider = effectiveProvider(row);
-  if (rawProvider !== undefined) {
-    return rawModel.startsWith(`${rawProvider}/`)
-      ? rawModel.slice(rawProvider.length + 1)
-      : rawModel;
-  }
-  const slash = rawModel.indexOf("/");
-  return slash > 0 && slash < rawModel.length - 1 ? rawModel.slice(slash + 1) : rawModel;
 }
 
 function resolveMode(state: RosterUpdate): RosterMode {
@@ -307,10 +292,8 @@ function makeBadgeSegment(theme: ObserverTheme, row: ObserverRow): Segment | und
 }
 
 function modelReserveWidth(row: ObserverRow, sepWidth: number, maxCap = 24): number {
-  const bare = bareModelName(row);
-  return bare === undefined && effectiveProvider(row) === undefined
-    ? 0
-    : sepWidth + Math.min(maxCap, bare?.length ?? 12);
+  const model = formatModelLabel(row, { compact: true, forceProvider: false });
+  return model === "" ? 0 : sepWidth + Math.min(maxCap, visibleWidth(model));
 }
 
 function pushModelForBudget(
@@ -524,13 +507,11 @@ function renderPeek(ctx: RowRenderContext): readonly string[] {
   packer.pushFit(identity);
   pushPeekStatus(packer, ctx, badgeReserve);
 
-  if (width >= 48) {
-    pushModelForBudget(packer, ctx, {
-      compact: true,
-      forceProvider: conflictModel,
-      reserveAfter: badgeReserve,
-    });
-  }
+  pushModelForBudget(packer, ctx, {
+    compact: true,
+    forceProvider: conflictModel,
+    reserveAfter: badgeReserve,
+  });
 
   if (badge !== undefined) {
     packer.pushFit(badge);
@@ -555,8 +536,7 @@ class GroupHeaderComponent {
     }
     const indicator = this.collapsed ? "▸" : "▾";
     const text = `${indicator} ${this.group.label} (${this.group.rows.length})`;
-    const color: ThemeColor = this.group.attention === true ? "warning" : "muted";
-    return [this.theme.bold(this.theme.fg(color, truncateToWidth(text, width, "…")))];
+    return [this.theme.bold(this.theme.fg("muted", truncateToWidth(text, width, "…")))];
   }
   invalidate(): void {
     // Purely derived from constructor props.
@@ -627,7 +607,7 @@ export class RosterList extends ScrollView {
     let cursor = startLine;
     const collapsed = state.collapsedGroups.has(group.key);
     const skipHeader =
-      meta.mode === "peek" && state.groups.length === 1 && !collapsed && group.attention !== true;
+      meta.mode === "peek" && state.groups.length === 1 && !collapsed && group.showHeader !== true;
     if (!skipHeader) {
       const header = new GroupHeaderComponent(this.options.theme, group, collapsed);
       this.body.addChild(
@@ -640,7 +620,7 @@ export class RosterList extends ScrollView {
     }
     for (const row of group.rows) {
       const selected = row.id === state.selected;
-      const bare = bareModelName(row);
+      const bare = formatModelLabel(row, { compact: true, forceProvider: false });
       const component = new RosterRowComponent({
         theme: this.options.theme,
         row,
@@ -648,7 +628,7 @@ export class RosterList extends ScrollView {
         focused: state.focused,
         now: state.now,
         duplicateName: meta.dupNames.has(row.name),
-        conflictModel: bare !== undefined && meta.conflicts.has(bare),
+        conflictModel: meta.conflicts.has(bare),
         peerProviders: meta.peerProviders,
         mode: meta.mode,
       });

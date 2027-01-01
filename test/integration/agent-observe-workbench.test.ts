@@ -49,7 +49,11 @@ interface WorkbenchFixture {
   readonly overlayRoot: () => Component;
 }
 
-function waitAll(fx: WorkbenchFixture, parts: readonly string[], reason: string): Promise<void> {
+function waitAll(
+  fx: Pick<WorkbenchFixture, "shown">,
+  parts: readonly string[],
+  reason: string,
+): Promise<void> {
   return until(() => parts.every((part) => fx.shown().includes(part)), reason, fx.shown);
 }
 
@@ -123,8 +127,8 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
     id: "wb-worker-02",
     name: "worker-02",
     createdAt: now - 9_000,
-    provider: "openai",
-    model: "gpt-5.4",
+    provider: "fireworks",
+    model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
     thinking: "xhigh",
     live: true,
     messages: [
@@ -135,7 +139,7 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
     const num = String(index).padStart(2, "0");
     publish({
       id: `wb-worker-${num}`,
-      name: `worker-${num}`,
+      name: index === 3 ? "worker-03-long-lane-name-with-a-descriptive-title" : `worker-${num}`,
       createdAt: now - (10_000 + index * 1000),
       provider: "google",
       model: "gemini-4",
@@ -192,7 +196,8 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
   for (const [width, height, expectedDivider] of [
     [150, 32, "│"],
     [94, 32, "── Inspector ──"],
-    [58, 32, "── Inspector ──"],
+    [67, 29, "── Inspector ──"],
+    [46, 18, "── Inspector ──"],
   ] as const) {
     terminal.setSize(width, height);
     await until(
@@ -204,11 +209,14 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
       `simultaneous overview + live inspector mounts at ${width}x${height}`,
       shown,
     );
+    assert.match(shown(), /deepseek-v4p1/u, `${width} columns show the model identity`);
+    assert.doesNotMatch(shown(), /accounts\/fireworks/u, "roster chrome omits the resource path");
+    assert.doesNotMatch(shown(), /�/u, "native rendering preserves terminal characters");
   }
   terminal.setSize(150, 32);
   await waitAll(
     fx,
-    ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
+    ["anthropic/claude-sonnet-4", "fireworks/deepseek-v4p1"],
     "wide split roster and banner surface both provider and model",
   );
 
@@ -229,8 +237,8 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
   terminal.send("a");
   await waitAll(
     fx,
-    ["FAIL_TRANSCRIPT", "Failed · end of transcript", "◉ Attention"],
-    "a jumps directly to the failed child on Attention",
+    ["FAIL_TRANSCRIPT", "Failed · end of transcript", "◉ Issues"],
+    "a jumps directly to the failed child on Issues",
   );
   assert.doesNotMatch(shown(), /Following live/, "failed run never claims Following live");
   terminal.send("a");
@@ -360,11 +368,15 @@ async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
 }
 
 async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
-  const { terminal, screen, shown } = fx;
+  const { terminal, screen, shown, lines } = fx;
   terminal.send("\x1b[Z");
-  await waitAll(fx, ["◉ Attention 2"], "⇧Tab switches Active → Attention");
+  await waitAll(fx, ["◉ Issues 2"], "⇧Tab switches Active → Issues");
+  terminal.setSize(67, 29);
+  await until(() => visibleWidth(lines()[0] ?? "") === 67, "render Issues at Fold width", shown);
+  assert.doesNotMatch(shown(), /�/u, "Issues at 67 columns emits no replacement characters");
+  terminal.setSize(150, 32);
   terminal.send("\x1b[Z");
-  await waitAll(fx, ["◉ All 21"], "⇧Tab switches Attention → All");
+  await waitAll(fx, ["◉ All 21"], "⇧Tab switches Issues → All");
   if (shown().includes("tab list")) {
     terminal.send("\t");
     await waitAll(fx, ["enter read"], "focus roster before jumping to its top");
@@ -425,6 +437,14 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
   await waitAll(fx, ["◉ Active 17"], "return to Active tab");
   terminal.click(screen, "worker-02");
   await waitAll(fx, ["SECRET_THOUGHT_02", "W02_MARKER"], "worker-02 initially renders thinking");
+  terminal.send("i");
+  await waitAll(
+    fx,
+    ["accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"],
+    "Details still exposes the original provider resource ID",
+  );
+  terminal.send("\x1b");
+  await until(() => !shown().includes("Identity & Lineage"), "close raw Details", shown);
   terminal.click(screen, "worker-01");
   await waitAll(fx, ["Reading earlier"], "return to frozen worker-01");
   if (shown().includes("enter read")) {
@@ -539,7 +559,7 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
 }
 
 nodeTest(
-  "live split workbench supports responsive panes, direct cycling, attention jump, paging, 16-entry LRU, filters, search, details/Esc precedence, live thinking toggle, and mouse targets",
+  "live split workbench supports responsive panes, direct cycling, issue jump, paging, 16-entry LRU, filters, search, details/Esc precedence, live thinking toggle, and mouse targets",
   { timeout: 30000 },
   async (t) => {
     const overlays = spy(TuiAltScreen.prototype, "showOverlay");
@@ -554,7 +574,40 @@ nodeTest(
 
     const { terminal, runtime, shown, lines, sendCommand } = session;
     const screen = session.screen();
-    await until(() => shown().includes("Agents: 17 active"), "initial workbench scan ready", shown);
+    const status = "Agents: 17 active · showing 4 · /agents";
+    for (const [width, height] of [
+      [67, 29],
+      [46, 18],
+      [150, 32],
+    ] as const) {
+      terminal.setSize(width, height);
+      await until(
+        () => shown().includes(status) && lines().length === height,
+        `live-only strip fits ${width}×${height}`,
+        shown,
+      );
+      const strip = lines().filter((line) => line.includes("Agents:") || line.includes("● worker"));
+      assert.equal(strip.length, 3, "the strip is a heading and two compact rows");
+      assert.equal(strip.join("").match(/\/agents/gu)?.length, 1);
+      assert.equal(strip.join("").match(/● worker-/gu)?.length, 4);
+      assert.ok(
+        strip.every((line) => visibleWidth(line) <= width),
+        strip.join("\n"),
+      );
+      assert.doesNotMatch(strip.join(""), /Issues|Attention|�/u);
+    }
+    terminal.setSize(46, 18);
+    await until(() => lines().length === 18, "resize before native strip tap", shown);
+    for (const [target, marker] of [
+      ["● worker-02", "W02_MARKER"],
+      ["● worker-01", "W01_TAIL"],
+    ] as const) {
+      terminal.click(screen, target);
+      await waitAll({ shown }, ["◉ Active 17", marker], `tap ${target} opens its run`);
+      terminal.send("\x1b");
+      await until(() => shown().includes(status), "return from tapped child to editor", shown);
+    }
+    terminal.setSize(100, 32);
     const openCommand = sendCommand("/agents");
     await until(
       () => shown().includes("Agents · read-only") && shown().includes("W02_MARKER"),

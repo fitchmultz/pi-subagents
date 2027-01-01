@@ -15,6 +15,7 @@ import { DetailsDrawer } from "../../src/agent/observe-details.ts";
 import { nextMovedId, resolveScreenInput } from "../../src/agent/observe-keymap.ts";
 import { dispatchLayoutMouse, renderLayoutFrame } from "../../src/agent/observe-layout.ts";
 import { rowSearchText, type RunDetailsSnapshot } from "../../src/agent/observe-model.ts";
+import { populateStrip } from "../../src/agent/observe-strip.ts";
 import { createTuiActions } from "../../src/shared/tui-action-factory.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { mouse, now, plainTheme, row } from "../support/agent-observe-model.ts";
@@ -372,6 +373,118 @@ nodeTest("roster Down starts at the first row and roster End is never Follow Liv
   });
 });
 
+nodeTest("workbench usage carries its history scope wherever it fits", () => {
+  const search = new tui.Input({ prompt: "/ " });
+  for (const [width, expectedUsage] of [
+    [46, ""],
+    [67, "All runs: ~$5426.96"],
+    [150, "All runs: ~$5426.96 · 11.3B tok"],
+  ] as const) {
+    const tabSelections: string[] = [];
+    const top = buildTopBar({
+      width,
+      theme: plainTheme,
+      tab: "active",
+      counts: { active: 6, issues: 8, all: 2553 },
+      usageSummary: "~$5426.96 · 11.3B tok",
+      checking: false,
+      searching: false,
+      searchQuery: "",
+      searchInput: search,
+      onSelectTab: (tab) => tabSelections.push(tab),
+      onOpenSearch: () => undefined,
+    });
+    const frame = renderLayoutFrame(top, width, 1, () => undefined);
+    const line = tui.stripTerminalSequences(frame.lines[0] ?? "");
+    assert.match(line, /◉ Active 6.*Issues 8.*All 2553.*\[\/\]/u);
+    assert.equal(line.includes("$"), expectedUsage !== "", line);
+    assert.ok(line.includes(expectedUsage) && tui.visibleWidth(line) <= width, line);
+    if (expectedUsage !== "") {
+      assert.match(line, /All 2553 {2,}All runs:/u);
+    }
+    const hitTop = {
+      handleMouse: (event: tui.TuiMouseEvent) => dispatchLayoutMouse(top, frame, event),
+    };
+    click(hitTop, tui.visibleWidth(line.slice(0, line.indexOf("Issues"))), width);
+    assert.deepEqual(tabSelections, ["issues"]);
+  }
+});
+
+nodeTest("compact live strip shows whole activity or waiting fields without adding rows", () => {
+  const rows = [
+    row("transport", "running", { name: "lane-06-transport", activity: "tool · observe_gate" }),
+    row("recovery", "running", { name: "lane-04-recovery", activity: "tool · observe_gate" }),
+    row("events", "running", { name: "lane-07-events", waitingCount: 1, activity: "tool · bash" }),
+    row("sync", "running", { name: "lane-sync", activity: "tool · bash" }),
+  ];
+  for (const width of [46, 67, 150]) {
+    const content = new tui.Container();
+    const opened: string[] = [];
+    populateStrip(content, plainTheme, { liveness: "ready", activeCount: 4, rows }, width, (id) =>
+      opened.push(id),
+    );
+    const lines = content.render(width).map(tui.stripTerminalSequences);
+    assert.equal(lines.length, 3);
+    assert.ok(lines.every((line) => tui.visibleWidth(line) <= width));
+    const work = lines.slice(1).join("\n");
+    assert.match(work, /lane-06-transport/u);
+    assert.match(work, /lane-04-recovery/u);
+    assert.match(work, /lane-07-events.*\bwait(?:ing)?\b/u);
+    assert.match(work, /\bbash\b/u);
+    assert.doesNotMatch(work, /\btool\b| · +(?:\n|$)|\bobs(?:…|\.\.\.)/u);
+    if (width >= 67) {
+      assert.equal(work.match(/\bobserve_gate\b/gu)?.length, 2);
+    }
+    for (const [i, run] of rows.entries()) {
+      const y = 1 + Math.floor(i / 2);
+      const line = lines[y] ?? "";
+      const x = line.indexOf(run.name);
+      assert.ok(x >= 0, line);
+      click(
+        { handleMouse: (event) => content.handleMouse({ ...event, y, height: lines.length }) },
+        tui.visibleWidth(line.slice(0, x)),
+        width,
+      );
+    }
+    assert.deepEqual(
+      opened,
+      rows.map(({ id }) => id),
+    );
+  }
+});
+
+nodeTest("compact inspector leaves room for a whole tool name and keeps necessary identity", () => {
+  const fixture = row("d1735f2500000000", "running", {
+    name: "lane-06-transport",
+    model: "native-observe",
+    thinking: "off",
+  });
+  for (const width of [46, 67, 150]) {
+    const options = {
+      width,
+      theme: plainTheme,
+      row: fixture,
+      position: { index: 0, total: 6 },
+      activity: "tool · observe_gate",
+      provider: undefined,
+      model: undefined,
+      thinking: undefined,
+      drawerOpen: false,
+      zoomed: false,
+      compactHeight: false,
+      focused: true,
+      now,
+      onToggleDetails: () => undefined,
+      onToggleZoom: () => undefined,
+    };
+    const header = buildInspectorHeader(options).render(width).map(tui.stripTerminalSequences);
+    assert.match(header[0] ?? "", /lane-06-transport.*\bobserve_gate\b/u);
+    assert.doesNotMatch(header.join("\n"), /d1735f25|\btool\b|\boff\b/u);
+    const duplicate = buildInspectorHeader({ ...options, duplicateName: true }).render(width);
+    assert.match(duplicate[0] ?? "", /lane-06-transport.*d1735f25/u);
+  }
+});
+
 nodeTest(
   "narrow chrome keeps search clickable and compacts inspector controls before clipping",
   () => {
@@ -382,9 +495,8 @@ nodeTest(
       width: 8,
       theme: plainTheme,
       tab: "all" as const,
-      counts: { active: 1234, attention: 99, all: 12345 },
+      counts: { active: 1234, issues: 99, all: 12345 },
       checking: false,
-      error: "",
       searching: false,
       searchQuery: "",
       searchInput: search,

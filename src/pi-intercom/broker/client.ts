@@ -60,8 +60,6 @@ export interface IntercomClientOptions {
   readonly sendTimeoutMs?: number;
   /** Timeout (ms) for a session list response. */
   readonly listTimeoutMs?: number;
-  /** @internal Pi's connection uses roster notices instead of raw departure events. */
-  readonly sessionLeft?: false;
 }
 
 interface ListOptions {
@@ -141,7 +139,6 @@ export class IntercomClient extends EventEmitter {
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
   private readonly listTimeoutMs: number;
-  private readonly sessionLeft: false | undefined;
 
   private readonly availableSlots: (() => number) | undefined;
 
@@ -150,7 +147,6 @@ export class IntercomClient extends EventEmitter {
     this.availableSlots = availableSlots;
     this.sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
     this.listTimeoutMs = options.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS;
-    this.sessionLeft = options.sessionLeft;
     this.lastRequests = new LastMessageRequests(this.listTimeoutMs);
     // Readers may also be attached or removed after registration.
     this.on("newListener", (event: string | symbol) => {
@@ -314,13 +310,14 @@ export class IntercomClient extends EventEmitter {
       if (remaining <= 0) {
         throw new Error("Connection timeout");
       }
+      // A raw observer subscribes before connecting; warm promotion reuses this registration.
       const registration = registrationFrame(
         session,
         requestedId,
         this.listenerCount("last_request") > 0,
         this.availableSlots?.(),
         this.wakes.registration(),
-        this.sessionLeft,
+        this.listenerCount("session_left") > 0,
       );
       this.standby.incumbent = { path, registration };
       const result = await connection.start(registration, remaining, signal);
