@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { actorKey } from "../../src/agent/actor-spawn.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
@@ -424,11 +425,28 @@ nodeTest(
     await once(child, "spawn");
     assert.ok(child.pid !== undefined);
     const live = ownIdentity(child.pid);
-    assert.notEqual(live.identity, "unverified");
+    // Keep remote birth checks where available; otherwise the owner still has the live handle.
+    const localActors =
+      live.identity === "unverified" ? new Map<string, typeof child>() : undefined;
     for (const id of ["live-a", "live-b"]) {
       const { dir } = writeRun(base, owner, id);
-      write(path.join(dir, "actor.lock", "process.json"), { ...live, token: id });
+      const claim = { ...live, token: id };
+      localActors?.set(actorKey({ directory: dir, ...claim }), child);
+      write(path.join(dir, "actor.lock", "process.json"), claim);
       write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
+    }
+    if (localActors !== undefined) {
+      const host: Record<symbol, unknown> = globalThis;
+      const registry = Symbol.for("@fitchmultz/pi-subagents/local-actors");
+      const previous = Object.getOwnPropertyDescriptor(host, registry);
+      host[registry] = localActors;
+      t.after(() => {
+        if (previous === undefined) {
+          Reflect.deleteProperty(host, registry);
+        } else {
+          Object.defineProperty(host, registry, previous);
+        }
+      });
     }
     const counts: unknown[] = [];
     const firstCount = Promise.withResolvers<unknown>();
