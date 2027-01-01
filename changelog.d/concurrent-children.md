@@ -1,3 +1,0 @@
-- Parallel launches spend less time waiting for one another to save their assignments. Each child still starts only after its command is saved.
-- Refresh the affected runs when a child reports progress or finishes, and combine intermediate activity updates without dropping results. Model timeouts stay visible through extended retries until the child makes progress or settles.
-- Preserve a child's ability to continue when Stop arrives during its final save. On Fitch Pi, idle children also release background job watches when no work is outstanding.

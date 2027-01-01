@@ -1,6 +1,6 @@
 {
   "name": "@fitchmultz/pi-subagents-roam",
-  "version": "0.52.194",
+  "version": "0.52.195",
   "private": true,
   "description": "Background delegation, run controls, and Intercom messaging.",
   "keywords": [

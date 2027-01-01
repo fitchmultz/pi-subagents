@@ -1,1 +1,0 @@
-- Child sessions honor the same MCP, codemode, and tool search replacements as the Pi CLI. An MCP replacement no longer opens unused connections through Pi's built-in MCP, and discovery tool replacements no longer prevent a child from starting (PIF-490).

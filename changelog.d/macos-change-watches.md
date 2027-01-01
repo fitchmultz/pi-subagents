@@ -1,1 +1,0 @@
-- Fix macOS stalls when child runs settle by replacing recursive directory watching with targeted change detection. Use native Chord watches when the installed Pi host provides them and asynchronous file metadata checks otherwise.

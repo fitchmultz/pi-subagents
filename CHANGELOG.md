@@ -2,7 +2,75 @@
 
 ## [Unreleased]
 
+## 0.52.195 - 2027-01-01
+
+<!-- npm-release:unreleased:start -->
+
 - Queue ready child reports when automatic context rollover commits, so Pi can include them in its next request without waiting for another turn.
+
+- The agent strip shows live work and clears when it finishes. Find failed, interrupted, or unreadable runs under **Issues** in `/agents`.
+- `/agents` opens on live work when available, keeps your selection as history loads, and labels totals across all runs. Narrow terminals show more of the message and less repeated routing information. Expand an Intercom card to see the full details.
+- The Pi and standalone viewers load saved runs in batches without waiting for a timer between batches or rereading every run directory to update usage.
+- Intercom skips departure notifications for clients that do not use them.
+
+- Retry transient lookup failures on a selected provider's stored API-key command before admitting a child assignment, and continue retryable mid-task provider errors beyond Pi's ordinary retry budget in the same run and conversation while surfacing `retrying` activity. Both honor disabled or zero retry settings, Stop, and terminal errors without silent reassignment or replaying completed work.
+- Settle child runs that exit without a complete visible final reply as `failed` (`No final reply.`) in native Pi and `unanswered` (`No final reply.`, or output-limit truncation) in Durable and Roam, and mark published reports awaiting review as `[unhandled]` in `agent_runs list` and `inspect` alongside review markers on completion notices so completed or incomplete assignments stay visibly outstanding until reviewed or continued.
+- Extend provider retries beyond the ordinary budget for active assignment-owned child generations in Durable and Roam on Fitch Pi via `GenerationTask.onRetryExhausted`, honoring disabled or zero retries, Stop, and terminal errors while Official Pi Durable and Roam 1.12.0 keep their existing retry policy.
+
+- Let in-place Intercom broker upgrades verify a slow successor within the existing upgrade deadline, so a completed handoff no longer reports a premature status timeout.
+- Keep read-only Intercom checks from reporting an equivalent default broker as stale when Node's compile cache or Git's optional locks are disabled.
+
+- Child sessions honor the same MCP, codemode, and tool search replacements as the Pi CLI. An MCP replacement no longer opens unused connections through Pi's built-in MCP, and discovery tool replacements no longer prevent a child from starting (PIF-490).
+
+- Launch cards preview the child's assignment. Expand to see the full prompt, model, thinking level, context, and directory. Completion cards lead with the answer and show small charges in fractions of a cent. Marking reports handled shows a short confirmation. Agents still receive the original IDs, details, and reports.
+- `/agents` shows each tool call right away, even when the main conversation is compact. Click a call to read its output or the Activity heading to hide the group. `Enter` and `Ctrl+O` toggle the selected row. Turning compact view off still shows full tool cards.
+
+- Deliver the child's final reply as its report, even if the child sent Intercom updates. In the coding agent and shared Durable and Roam integration, preserve a finished report through silent sibling-update turns within the same assignment, without overriding new requests, new work, Stop, or errors. Usage still includes later turns.
+
+- Parallel launches spend less time waiting for one another to save their assignments. Each child still starts only after its command is saved.
+- Refresh the affected runs when a child reports progress or finishes, and combine intermediate activity updates without dropping results. Model timeouts stay visible through extended retries until the child makes progress or settles.
+- Preserve a child's ability to continue when Stop arrives during its final save. On Fitch Pi, idle children also release background job watches when no work is outstanding.
+
+- Fix macOS stalls when child runs settle by replacing recursive directory watching with targeted change detection. Use native Chord watches when the installed Pi host provides them and asynchronous file metadata checks otherwise.
+
+- Intercom sends changed roster entries instead of repeating the whole list after each update. Reconnecting peers still get a complete list.
+- `/peers` shows when the list was fetched and distinguishes checkouts with the same name. Stopping a device search keeps finished results and identifies cancelled devices.
+- Child launches and `/agents` refreshes skip redundant checks of completed runs. A missed file notification no longer delays stall recovery while history loads.
+- `/agents` counts only active runs as running, keeps each attempt's transcript with its own status, and clears the waiting state when work resumes. Rejected guidance no longer stops background work.
+- Collapsed cards show incoming messages, matching peers, and the reason a child failed. On narrow screens, status and truncation indicators take priority over shortcut hints.
+- Child processes reuse Node's compilation cache when available. Warm sessions avoid reprocessing old commands, usage records, and completion receipts.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep shared workflow pins aligned across GitHub repository spellings (#762) ([eb15385](https://github.com/fitchmultz/pi-subagents/commit/eb1538579c029fb47c6e94b4791d1313df81aa75))
+
+### What's Changed
+
+- Keep shared workflow pins aligned across GitHub repository spellings by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/762
+- Keep the original child assignment through outages and make missing reports visible by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/763
+- fix(intercom): cancel timed-out last and receipt reads at the broker by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/765
+- Confirm Roam Intercom delivery after the host saves the input by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/764
+- Use the published build layout for npm version comparisons by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/766
+- Find any matching Intercom peer without waiting for every device and skip redundant history lookups by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/767
+- Verify Intercom broker takeover within the upgrade deadline by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/768
+- Keep completed child reports when a sibling update gets a silent reply by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/770
+- Split oversized test suites and balance unit and integration tests across CI shards by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/769
+- Wait for broker rollback when the candidate exits during ownership lookup by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/771
+- fix(intercom): show known project lead names while path lookup is pending (PSA-325) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/772
+- Show Intercom replies as they arrive and keep peers reachable through broker upgrades by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/773
+- Queue ready child reports when automatic rollover commits by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/774
+- Keep child launches, progress, and completions reliable under parallel load by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/775
+- Include ready child reports in the first request after rollover by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/776
+- Keep swarm status, history, and peer updates accurate under load by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/777
+- Show live agents without historical alerts and load saved runs faster by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/779
+- Steer peer messages and child reports into the next eligible request by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/778
+- Keep macOS child reports and commands moving when directory notifications stall (1/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/781
+- Deliver saved child reports before the next busy turn by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/782
+- Make child assignments, activity, and answers readable on narrow terminals by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/780
+- Show child tool calls immediately in the agent viewer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/783
+- Keep read-only Intercom checks consistent after a package update by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/784
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.194...v0.52.195
 
 ## 0.52.194 - 2026-12-31
 

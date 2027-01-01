@@ -1,6 +1,0 @@
-- Intercom sends changed roster entries instead of repeating the whole list after each update. Reconnecting peers still get a complete list.
-- `/peers` shows when the list was fetched and distinguishes checkouts with the same name. Stopping a device search keeps finished results and identifies cancelled devices.
-- Child launches and `/agents` refreshes skip redundant checks of completed runs. A missed file notification no longer delays stall recovery while history loads.
-- `/agents` counts only active runs as running, keeps each attempt's transcript with its own status, and clears the waiting state when work resumes. Rejected guidance no longer stops background work.
-- Collapsed cards show incoming messages, matching peers, and the reason a child failed. On narrow screens, status and truncation indicators take priority over shortcut hints.
-- Child processes reuse Node's compilation cache when available. Warm sessions avoid reprocessing old commands, usage records, and completion receipts.
