@@ -163,6 +163,8 @@ Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside
 `intercom` over the bundled MCP server, with runs owned by `agy-<conversationId>`
 and completions delivered through the same `agentapi` wake and hook
 queue path as inbound Intercom messages.
+On macOS, the adapter watches the control socket's parent directory while
+waiting to reclaim the socket. It also retries in case a change is missed.
 
 ## `agent_runs`
 
@@ -733,17 +735,21 @@ outside `actor.lock` and are never unlinked. Contention refuses the operation
 without waiting or reclaiming a live lock; retry after the other operation finishes.
 Closing the connection or process exit releases the OS lock.
 
-Completion delivery and the interactive inventory share directory watches.
-On macOS, one native recursive watch stays on the owner's run directory as
-children settle. Other platforms watch the owner and relevant run directories
-individually. Pending-accounting journals outside the owner's directory keep
-their own directory watches.
-Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
-Change hints trigger fresh reads; canonical results, admissions, and journal
-receipts decide delivery. A named launch refreshes membership without
-rereading settled siblings. Ambiguous hints, a replaced owner directory, and
-re-arming a lost owner watch can still require a full reconciliation. An
-unavailable watch falls back to 200 ms polling;
+Completion delivery and `/agents` share change detection. On macOS, when the
+installed Pi host provides Chord's native watcher, it watches the main's run
+directory for membership changes and directly tracks paths needed for active runs
+and pending accounting, including journals stored elsewhere. Without that
+watcher, as on current Official Pi builds, asynchronous file metadata checks
+follow those paths while they are relevant. Neither macOS backend polls settled
+history run by run. Linux and other platforms use `fs.watch` on the main's run
+directory and the directories containing relevant files.
+
+Change hints trigger fresh reads; saved results, admissions, and journal
+receipts decide delivery. Child exits, settlement, and `agent_runs` controls
+can also trigger reconciliation. A named launch refreshes membership without
+rereading settled siblings. Ambiguous hints, replacement of the main's run
+directory, or re-arming its watch can still require a full reconciliation. If a
+watch is unavailable, completion falls back to polling at 200 ms intervals;
 transient reconciliation errors retry with backoff. If an admitted actor exits
 without a result, the parent receives one `interrupted` notice unless a successor
 has already taken over. No result is invented and no work is replayed. Inspect

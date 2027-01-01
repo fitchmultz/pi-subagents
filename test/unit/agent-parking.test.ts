@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { loadSDK, packageRoot, type WorkingState } from "../../src/agent/host.ts";
 import { ParkedChildren, Parking } from "../../src/agent/parking.ts";
@@ -17,6 +17,16 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { fixture, parkedFixture } from "../support/agent-parking-fixture.ts";
 
+function recordFileReads(t: TestContext) {
+  const readFile = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return readFile;
+}
+
 nodeTest(
   "parked lookup skips damaged and foreign siblings and stops at the matching run",
   async (t) => {
@@ -27,6 +37,11 @@ nodeTest(
     const sibling = (id: string) => path.join(base, id, "launch.json");
     const unusedSDK = path.join(base, "unused-sdk");
     const last = sibling("z-later");
+    const sdk = fs.realpathSync(packageRoot());
+    const manifest = path.join(sdk, "package.json");
+    const unusedManifest = path.join(unusedSDK, "package.json");
+    fs.mkdirSync(unusedSDK);
+    fs.copyFileSync(manifest, unusedManifest);
     fs.mkdirSync(path.dirname(sibling("a-broken")));
     fs.writeFileSync(sibling("a-broken"), "{broken");
     write(sibling("b-foreign"), { ...launch, id: "b-foreign", owner: "another-owner" });
@@ -38,15 +53,9 @@ nodeTest(
       sdk: unusedSDK,
     });
     write(last, { ...launch, id: "z-later" });
-    const sdk = packageRoot();
     write(file, { ...launch, sdk });
     const open = t.mock.method(fs, "openSync");
-    const readFile = t.mock.method(fs, "readFileSync");
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+    const readFile = recordFileReads(t);
 
     assert.equal(await children.history(peer), undefined);
     const wake = await children.wake(peer);
@@ -54,14 +63,12 @@ nodeTest(
     assert.match(wake.reason, /No parked working state for this configuration/);
     assert.ok(open.mock.calls.some(({ arguments: [name] }) => name === file));
     assert.ok(!open.mock.calls.some(({ arguments: [name] }) => name === last));
-    assert.ok(
-      !readFile.mock.calls.some(
-        ({ arguments: [name] }) => name === path.join(unusedSDK, "package.json"),
-      ),
-    );
-
-    assert.ok(
-      !readFile.mock.calls.some(({ arguments: [name] }) => name === path.join(sdk, "package.json")),
+    assert.deepEqual(
+      readFile.mock.calls
+        .map(({ arguments: [name] }) => name)
+        .filter((name) => name === manifest || name === unusedManifest),
+      [],
+      "looking up history and rejecting an unparked wake do not resolve either SDK",
     );
     fs.writeFileSync(path.join(runDir, "parked.json"), "{broken");
     await assert.rejects(children.history(peer), /Invalid JSON file .*parked\.json/);
@@ -208,7 +215,9 @@ nodeTest(
 nodeTest(
   "a settled startup failure cannot turn an unadmitted move into a same-project wake",
   async (t) => {
-    const { agentDir, base, launch, runDir } = fixture(t);
+    const { agentDir, base, launch: initial, runDir } = fixture(t);
+    const sdkRoot = fs.realpathSync(packageRoot());
+    const launch = { ...initial, sdk: sdkRoot };
     parkedFixture(runDir, launch);
     const move = successor(base, launch, "move", { cwd: agentDir });
     assert.ok(move);
@@ -220,7 +229,7 @@ nodeTest(
     });
     const retry = successor(base, move, "retry");
     assert.ok(retry);
-    const sdk = await loadSDK(packageRoot());
+    const sdk = await loadSDK(sdkRoot);
     fs.writeFileSync(
       launch.sessionFile,
       JSON.stringify({
@@ -233,7 +242,14 @@ nodeTest(
     );
     assert.equal(pendingActorReset(base, move), true);
     assert.equal(pendingActorReset(base, retry), true);
-    await assert.rejects(wakeActor(base, retry), /No parked working state/);
+    const readFile = recordFileReads(t);
+    await assert.rejects(wakeActor(base, launch), /No parked working state/);
+    assert.ok(
+      !readFile.mock.calls.some(
+        ({ arguments: [name] }) => name === path.join(sdkRoot, "package.json"),
+      ),
+      "a successor with a pending cwd reset does not resolve its SDK",
+    );
     const parking = new Parking(base, retry, "retry", sdk);
     assert.equal(parking.open().getCwd(), agentDir);
     assert.equal(parking.saved, undefined);

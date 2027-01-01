@@ -84,6 +84,7 @@ nodeIt("background wait reports a failure removing its receipt", async (t) => {
 
 nodeIt(
   "DirectoryWatch clears polling on disappearance/replacement and retries same-identity on backoff",
+  { skip: process.platform === "darwin" },
   (t) => {
     const root = testDirectory(t, "watch-");
     const watched = path.join(root, "commands");
@@ -136,6 +137,61 @@ nodeIt(
     now = 3_050;
     assert.equal(dw.ensure(), "armed");
     assert.equal(watchCalls, 4);
+  },
+);
+
+nodeIt(
+  "Darwin DirectoryWatch preserves pending target hints on equal and omitted targets and rebinds changed targets",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const root = testDirectory(t, "watch-darwin-");
+    const watched = path.join(root, "commands");
+    fs.mkdirSync(watched);
+    const first = path.join(watched, "first");
+    const other = path.join(watched, "other");
+    const next = path.join(watched, "next");
+    const hints: (string | null)[] = [];
+    const waitForHint = (file: string) =>
+      t.waitFor(() => assert.ok(hints.includes(file)), { interval: 10, timeout: 5000 });
+    const dw = new DirectoryWatch(
+      watched,
+      (file) => {
+        hints.push(file);
+        return true;
+      },
+      () => undefined,
+      { targets: new Set([first, other]) },
+    );
+    t.after(() => dw.close());
+
+    assert.equal(dw.ensure(), "armed");
+    fs.writeFileSync(first, "published");
+    // Rebinding an equal set here would baseline the publish before its queued hint arrives.
+    assert.equal(dw.ensure(new Set([other, first])), "changed");
+    await waitForHint("first");
+
+    hints.length = 0;
+    fs.writeFileSync(other, "published");
+    assert.equal(dw.ensure(), "changed");
+    await waitForHint("other");
+
+    hints.length = 0;
+    assert.equal(dw.ensure(new Set([next])), "watching");
+    fs.writeFileSync(next, "published");
+    await waitForHint("next");
+
+    hints.length = 0;
+    fs.appendFileSync(first, " ignored");
+    fs.appendFileSync(next, " edited");
+    await waitForHint("next");
+    assert.ok(!hints.includes("first"));
+
+    hints.length = 0;
+    fs.renameSync(watched, path.join(root, "old-commands"));
+    fs.mkdirSync(watched);
+    assert.equal(dw.ensure(), "armed");
+    fs.writeFileSync(next, "published in replacement");
+    await waitForHint("next");
   },
 );
 
@@ -206,55 +262,59 @@ nodeIt(
   },
 );
 
-nodeIt("DirectoryWatch backs off exponentially across repeated async watcher error events", (t) => {
-  const root = testDirectory(t, "watch-async-err-");
-  const watched = path.join(root, "commands");
-  fs.mkdirSync(watched, { mode: 0o700 });
-  let now = 1_000;
-  t.mock.method(performance, "now", () => now);
-  const origWatch = fs.watch;
-  const watchers: fs.FSWatcher[] = [];
-  t.mock.method(fs, "watch", (...args: Parameters<typeof fs.watch>) => {
-    const watcher = origWatch(...args);
-    watchers.push(watcher);
-    return watcher;
-  });
-  syncMocks(t);
+nodeIt(
+  "DirectoryWatch backs off exponentially across repeated async watcher error events",
+  { skip: process.platform === "darwin" },
+  (t) => {
+    const root = testDirectory(t, "watch-async-err-");
+    const watched = path.join(root, "commands");
+    fs.mkdirSync(watched, { mode: 0o700 });
+    let now = 1_000;
+    t.mock.method(performance, "now", () => now);
+    const origWatch = fs.watch;
+    const watchers: fs.FSWatcher[] = [];
+    t.mock.method(fs, "watch", (...args: Parameters<typeof fs.watch>) => {
+      const watcher = origWatch(...args);
+      watchers.push(watcher);
+      return watcher;
+    });
+    syncMocks(t);
 
-  const dw = new DirectoryWatch(
-    watched,
-    () => true,
-    () => undefined,
-  );
-  t.after(() => dw.close());
+    const dw = new DirectoryWatch(
+      watched,
+      () => true,
+      () => undefined,
+    );
+    t.after(() => dw.close());
 
-  assert.equal(dw.ensure(), "armed");
-  assert.equal(watchers.length, 1);
-  watchers[0]?.emit("error", new Error("async-1"));
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 1);
+    watchers[0]?.emit("error", new Error("async-1"));
 
-  // First retry waits 1000ms.
-  now = 1_900;
-  assert.equal(dw.ensure(), "unwatched");
-  assert.equal(watchers.length, 1);
-  now = 2_000;
-  assert.equal(dw.ensure(), "armed");
-  assert.equal(watchers.length, 2);
-  watchers[1]?.emit("error", new Error("async-2"));
+    // First retry waits 1000ms.
+    now = 1_900;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 1);
+    now = 2_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 2);
+    watchers[1]?.emit("error", new Error("async-2"));
 
-  // Second retry backs off to 2000ms (not reset to 1000ms).
-  now = 3_500;
-  assert.equal(dw.ensure(), "unwatched");
-  assert.equal(watchers.length, 2);
-  now = 4_000;
-  assert.equal(dw.ensure(), "armed");
-  assert.equal(watchers.length, 3);
-  watchers[2]?.emit("error", new Error("async-3"));
+    // Second retry backs off to 2000ms (not reset to 1000ms).
+    now = 3_500;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 2);
+    now = 4_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 3);
+    watchers[2]?.emit("error", new Error("async-3"));
 
-  // Third retry backs off to 4000ms.
-  now = 7_500;
-  assert.equal(dw.ensure(), "unwatched");
-  assert.equal(watchers.length, 3);
-  now = 8_000;
-  assert.equal(dw.ensure(), "armed");
-  assert.equal(watchers.length, 4);
-});
+    // Third retry backs off to 4000ms.
+    now = 7_500;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 3);
+    now = 8_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 4);
+  },
+);

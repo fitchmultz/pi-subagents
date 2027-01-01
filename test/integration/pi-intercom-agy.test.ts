@@ -2,15 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import fs, {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-  type WatchListener,
-  type WatchOptionsWithStringEncoding,
-} from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path from "node:path";
@@ -175,24 +167,15 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   assert.equal(runsWire["additionalProperties"], false);
 }
 
-function mockReclaimTriggers(
-  t: TestContext,
-  watch: (
-    dir: string,
-    options: WatchOptionsWithStringEncoding,
-    listener: WatchListener<string>,
-  ) => fs.FSWatcher,
-) {
-  const watcher = t.mock.method(fs, "watch", watch);
+function mockFallbackClock(t: TestContext): void {
   syncBuiltinESMExports();
   deferCleanup(t, () => {
     // Restore real timers before publishing built-in exports, even on early failure.
     t.mock.timers.reset();
-    watcher.mock.restore();
+    t.mock.restoreAll();
     syncBuiltinESMExports();
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  return watcher;
 }
 
 nodeTest("agy commands run through a symlinked package but stay inert on import", (t) => {
@@ -627,13 +610,18 @@ nodeTest(
 
     assert.equal(await hubA.start(), socketPath);
 
-    // Exercise the fallback deterministically. The next test isolates watcher delivery.
-    const watch = mockReclaimTriggers(t, () => {
-      throw new Error("Directory watching unavailable");
+    // Simulate an unavailable watch at the path probe shared by both backends.
+    const stat = fs.statSync;
+    const directory = path.dirname(socketPath);
+    const probe = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+      if (args[0] === directory) {
+        throw Object.assign(new Error("Directory watch path unavailable"), { code: "EIO" });
+      }
+      return stat(...args);
     });
+    mockFallbackClock(t);
 
     assert.equal(await hubB.start(), null);
-    assert.equal(watch.mock.callCount(), 1);
     assert.equal(hubB.controlSocketPath, null);
 
     assert.equal(existsSync(socketPath), true);
@@ -645,6 +633,8 @@ nodeTest(
     probeA.end();
 
     await hubA.close();
+    assert.ok(probe.mock.calls.some(({ arguments: [file] }) => file === directory));
+    assert.equal(hubB.controlSocketPath, null, "no watch wake preceded the fallback");
     t.mock.timers.runAll();
     t.mock.timers.reset();
     await waitFor(() => (hubB.controlSocketPath === socketPath ? true : undefined));
@@ -696,6 +686,7 @@ nodeTest(
 
 nodeTest(
   "AgyBridgeHub rechecks a watcher notification received during a live socket probe",
+  { timeout: 5000 },
   async (t) => {
     isolatedAgent(t, "agy-agent-");
     const lsPid = process.pid + 100_000;
@@ -707,33 +698,60 @@ nodeTest(
     owner.listen(socketPath);
     await once(owner, "listening");
 
-    const watch = fs.watch;
-    let notify: (() => void) | undefined;
-    mockReclaimTriggers(t, (dir, options, listener) => {
-      notify = () => listener("rename", path.basename(socketPath));
-      return watch(dir, options);
-    });
     const hub = new AgyBridgeHub(lsPid);
     deferCleanup(t, () => hub.close());
-    assert.equal(await hub.start(), null);
-    assert.ok(notify);
-    const emitChange = notify;
-
+    const observed = Promise.withResolvers<undefined>();
+    const lstat = fs.lstatSync;
+    let retired = false;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      if (retired && args[0] === socketPath) {
+        observed.resolve(undefined);
+      }
+      return lstat(...args);
+    });
+    const watches = t.mock.method(fs, "watch");
     const connect = net.createConnection;
-    t.mock.method(
-      net,
-      "createConnection",
-      () => {
-        const probe = connect(socketPath);
-        probe.once("connect", () => {
-          owner.close();
-          emitChange();
+    const held = Promise.withResolvers<() => void>();
+    let connections = 0;
+    // Leave the controlled probe pending until the real watcher receipt, even on a busy host.
+    t.mock.method(AbortSignal, "timeout", () => t.signal, { times: 2 });
+    t.mock.method(net, "createConnection", (options: net.NetConnectOpts) => {
+      const socket = connect(options);
+      if (++connections === 2) {
+        // Intercept only the notification from the actual post-arm connect. The socket
+        // has connected, but the hub cannot finish the liveness probe until released.
+        const emit = socket.emit.bind(socket);
+        const gate = t.mock.method(socket, "emit", (event: string | symbol, ...args: unknown[]) => {
+          if (event !== "connect") {
+            return emit(event, ...args);
+          }
+          held.resolve(() => {
+            gate.mock.restore();
+            socket.emit("connect");
+          });
+          return true;
         });
-        return probe;
-      },
-      { times: 1 },
-    );
-    emitChange();
+      }
+      return socket;
+    });
+    mockFallbackClock(t);
+
+    assert.equal(await hub.start(), null);
+    const release = await held.promise;
+    try {
+      if (process.platform !== "darwin") {
+        const watcher = watches.mock.calls[0]?.result;
+        assert.ok(watcher);
+        watcher.once("change", () => observed.resolve(undefined));
+      }
+      owner.close();
+      retired = true;
+      await observed.promise;
+      assert.equal(connections, 2, "the real notification arrived during the held probe");
+      assert.equal(hub.controlSocketPath, null);
+    } finally {
+      release();
+    }
     await waitFor(() => (hub.controlSocketPath === socketPath ? true : undefined));
   },
 );

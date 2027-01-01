@@ -1,7 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import childProcess, { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import childProcess, { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -13,12 +12,11 @@ import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { notifications } from "../../src/agent/notifications.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
 import { readResult } from "../../src/agent/usage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { readBootId } from "../../src/shared/linux-process.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
+import { spawnFixtureActor, usageLaunch } from "../support/agent-launch.ts";
 import { isolateObservationSockets } from "../support/agent-observe-model.ts";
 import { record } from "../support/assertions.ts";
 import { flushImmediates } from "../support/completion-delivery.ts";
@@ -67,6 +65,8 @@ const emptyReceipts = (where: "file" | "memory" = "file") => ({
   completions: () => new Map<string, string>(),
 });
 
+const hintWait = { interval: 10, timeout: 5000 };
+
 nodeTest(
   "an idle owner scan re-enrolls a replaced directory and receives the next native completion hint",
   { skip: process.platform === "win32" },
@@ -79,8 +79,6 @@ nodeTest(
     const watches = createWatches(t, () => {
       wakes += 1;
     });
-    const tracked = t.mock.method(fs, "watch");
-    syncBuiltinMock(t, tracked.mock);
     const scan = (verifyPending: boolean) => {
       const result = watches.scan(emptyReceipts(), base, owner, undefined, false, verifyPending);
       const state = watches.update(base, result.paths);
@@ -88,42 +86,23 @@ nodeTest(
     };
     assert.equal(scan(true).state, "rescan");
     assert.equal(scan(false).state, "hints");
-    const first = tracked.mock.calls[0]?.result;
-    assert.ok(first);
-    const close = t.mock.method(first, "close");
 
     fs.renameSync(base, path.join(root, "retired"));
     fs.mkdirSync(base);
-    assert.equal(scan(true).state, "hints");
-    assert.equal(close.mock.callCount(), 1, "the empty replacement retires the original inode");
-    const replacement = tracked.mock.calls[1]?.result;
-    assert.ok(replacement, "the explicit scan enrolled the replacement without a recovery probe");
+    assert.equal(scan(true).state, "hints", "the explicit scan enrolls the replacement");
 
-    const marker = "watch-ready";
-    const id = "next";
-    let ready = false;
-    let sawRun = false;
-    replacement.on("change", (_event, file) => {
-      ready ||= file === marker;
-      sawRun ||= file === id;
-    });
+    const beforeMarker = wakes;
+    fs.writeFileSync(path.join(base, "watch-ready"), "");
     await t.waitFor(
-      () => {
-        if (!ready) {
-          fs.writeFileSync(path.join(base, marker), "");
-        }
-        assert.ok(ready, "the replacement is sending native events");
-      },
-      { interval: 10 },
+      () => assert.ok(wakes > beforeMarker, "the replacement generates a membership hint"),
+      hintWait,
     );
-    assert.equal(scan(false).state, "hints");
-    assert.equal(tracked.mock.callCount(), 2, "a same-inode entry change keeps the watch");
+    assert.equal(scan(false).state, "hints", "a same-inode entry change keeps the watch");
     const before = wakes;
+    const id = "next";
     const { dir } = writeRun(base, owner, id);
     write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
-    await t.waitFor(() => assert.ok(sawRun && wakes > before, "the new run woke the idle owner"), {
-      interval: 10,
-    });
+    await t.waitFor(() => assert.ok(wakes > before, "the new run woke the idle owner"), hintWait);
     assert.deepEqual(
       scan(false).notices.map((notice) => notice.id),
       [id],
@@ -132,9 +111,8 @@ nodeTest(
 );
 
 nodeTest(
-  "a lost Darwin owner watch polls indexed inputs and re-arms without absorbing an outside journal",
-  { skip: process.platform !== "darwin" },
-  (t) => {
+  "an outside journal hint stays scoped when its directory disappears and re-arms",
+  async (t) => {
     const root = createTempDir(t, "watches-owner-loss-");
     const base = path.join(root, "owner");
     const journalDir = path.join(root, "owner-journal");
@@ -146,9 +124,6 @@ nodeTest(
     const watches = createWatches(t, () => {
       wakes += 1;
     });
-    const tracked = t.mock.method(fs, "watch");
-    syncBuiltinMock(t, tracked.mock);
-    t.mock.method(performance, "now", () => 1000);
     const scan = () => {
       const result = watches.scan(emptyReceipts(), base, owner, undefined, false, false);
       const inputs = new Map(result.paths);
@@ -164,25 +139,41 @@ nodeTest(
     writeRun(base, owner, "other");
     assert.equal(scan().state, "rescan", "enrolling the new owner reconciles its inputs");
     assert.equal(scan().state, "hints");
-    assert.deepEqual(
-      tracked.mock.calls.map(({ arguments: [directory, options] }) => [directory, options]),
-      [
-        [base, { persistent: false, recursive: true }],
-        [journalDir, { persistent: false, recursive: false }],
-      ],
-    );
-    const ownerWatch = tracked.mock.calls[0]?.result;
-    const journalWatch = tracked.mock.calls[1]?.result;
-    assert.ok(ownerWatch);
-    assert.ok(journalWatch);
-    journalWatch.emit("change", "change", "child.jsonl");
+    const beforeJournal = wakes;
+    fs.appendFileSync(journal, "first edit\n");
+    await t.waitFor(() => assert.ok(wakes > beforeJournal), hintWait);
     assert.deepEqual(scan().invalidated, new Set(["first"]));
 
-    const beforeError = wakes;
-    ownerWatch.emit("error", new Error("owner stream failed"));
-    assert.equal(wakes, beforeError + 1);
+    const beforeLoss = wakes;
+    fs.rmSync(journalDir, { recursive: true });
+    await t.waitFor(
+      () => assert.ok(wakes > beforeLoss, "directory loss wakes the owner"),
+      hintWait,
+    );
+    assert.equal(watches.recover(), true);
+    const lost = scan();
+    assert.equal(lost.state, "poll");
+    assert.deepEqual(lost.invalidated, new Set(["first"]), "the lost watch stays scoped");
+
+    fs.mkdirSync(journalDir);
+    fs.writeFileSync(journal, "replacement\n");
+    assert.equal(watches.recover(), true, "recovery enrolls the new directory identity");
+    assert.equal(scan().state, "hints");
+    const beforeReplacement = wakes;
+    fs.appendFileSync(journal, "second edit\n");
+    await t.waitFor(() => assert.ok(wakes > beforeReplacement), hintWait);
+    assert.deepEqual(scan().invalidated, new Set(["first"]));
+
+    fs.rmSync(journalDir, { recursive: true });
+    assert.equal(watches.recover(), true);
     assert.equal(scan().state, "poll");
     write(path.join(dir, "result.json"), { id: "first", owner, status: "completed", endedAt: 1 });
+    assert.deepEqual(scan().notices, [], "the journal fallback does not read an untouched run");
+    assert.equal(
+      watches.recover(),
+      true,
+      "recovery also catches indexed hints that have not arrived",
+    );
     const polled = scan();
     assert.deepEqual(polled.invalidated, new Set(["first"]));
     assert.deepEqual(
@@ -190,15 +181,43 @@ nodeTest(
       ["first"],
     );
 
-    fs.renameSync(base, path.join(root, "retired"));
-    writeRun(base, owner, "replacement");
-    assert.equal(watches.recover(), true, "a new owner identity bypasses the old watch backoff");
-    assert.equal(tracked.mock.calls.length, 3, "recovery re-enrolls only the owner");
-    assert.deepEqual(tracked.mock.calls[2]?.arguments.slice(0, 2), [
-      base,
-      { persistent: false, recursive: true },
-    ]);
-    assert.deepEqual(scan().awaitedRunIds, new Set(["replacement"]));
+    assert.deepEqual(polled.awaitedRunIds, new Set(["other"]));
+  },
+);
+
+nodeTest(
+  "dropping a watch target reconciles only a retained input changed before rebinding",
+  (t) => {
+    const base = createTempDir(t, "watches-retarget-");
+    const owner = "owner";
+    const { dir } = writeRun(base, owner, "first");
+    writeRun(base, owner, "other");
+    const watches = createWatches(t);
+    const scan = () => watches.scan(emptyReceipts(), base, owner, undefined, false, false);
+    const observerPaths = (...names: readonly string[]) =>
+      new Map([["first", new Set(names.map((name) => path.join(dir, name)))]]);
+    const waiting = observerPaths("waiting.json");
+    const initial = scan();
+    assert.equal(
+      watches.update(base, initial.paths, observerPaths("waiting.json", "telemetry.json")),
+      "rescan",
+    );
+    const { paths } = scan();
+    assert.equal(
+      watches.update(base, paths, waiting),
+      "hints",
+      "target removal alone needs no scan",
+    );
+
+    // Publish before retargeting and keep the scan in this stack, before the old watcher can hint.
+    write(path.join(dir, "result.json"), { id: "first", owner, status: "completed", endedAt: 1 });
+    assert.equal(watches.update(base, paths), "rescan");
+    const result = scan();
+    assert.deepEqual(result.invalidated, new Set(["first"]));
+    assert.deepEqual(
+      result.notices.map(({ id }) => id),
+      ["first"],
+    );
   },
 );
 
@@ -412,59 +431,48 @@ nodeTest(
       const { dir } = writeRun(base, owner, id);
       write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
     }
-    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-      detached: true,
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    const exited = once(child, "exit");
-    t.after(async () => {
-      child.stdin.end();
-      await exited;
-    });
-    await once(child, "spawn");
-    assert.ok(child.pid !== undefined);
-    const live = ownIdentity(child.pid);
+    const actor = await spawnFixtureActor(t);
     for (const id of ["live-a", "live-b"]) {
       const { dir } = writeRun(base, owner, id);
-      write(path.join(dir, "actor.lock", "process.json"), { ...live, token: id });
+      actor.claim(dir, id);
       write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
     }
     const counts: unknown[] = [];
-    native.pi.events.on("pi-subagents:children-count", (count) => counts.push(count));
+    native.pi.events.on("pi-subagents:children-count", (count) => {
+      counts.push(count);
+    });
     t.mock.method(native.pi, "sendMessage", () => undefined);
-    const tracked = t.mock.method(fs, "watch");
-    syncBuiltinMock(t, tracked.mock);
     t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
-    const firstBatch = Promise.withResolvers<undefined>();
+    let hydrated = false;
     const coordinator = new CompletionCoordinator(
       native.pi,
       new BackgroundReporter(() => undefined),
       async () => (binding, changed) =>
         new Observer(binding.context, binding.base, () => {
           changed();
-          firstBatch.resolve(undefined);
+          hydrated = true;
         }),
     );
     t.after(() => coordinator.close());
     coordinator.start({ base, agentDir: root, host: undefined, owner, context });
     coordinator.scan();
+    // The first observer batch is independent of the remote actors' liveness check.
+    await t.waitFor(() => assert.deepEqual(counts[0], { activeCount: 2 }), hintWait);
     assert.ok(await coordinator.getObserver());
-    await firstBatch.promise;
-    assert.deepEqual(counts.at(-1), { activeCount: 2 });
-    assert.ok(tracked.mock.calls.length > 0);
-    for (const { result } of tracked.mock.calls) {
-      result?.removeAllListeners("change");
-    }
+    await t.waitFor(() => assert.ok(hydrated, "the first observer batch has published"), hintWait);
     const stall = path.join(base, "live-a", "model-stalled");
     const telemetry = path.join(base, "live-b", "telemetry.json");
+    // Run recovery in the same stack as each publication, before I/O can deliver a hint.
     fs.writeFileSync(stall, "");
     write(telemetry, { turns: 2, compactions: 0, costUsd: 0.01 });
+    assert.deepEqual(counts.at(-1), { activeCount: 2 });
     t.mock.timers.tick(5000);
     assert.deepEqual(counts.at(-1), { activeCount: 2, stalledCount: 1 });
     await flushImmediates();
 
     fs.unlinkSync(stall);
     write(telemetry, { turns: 3, compactions: 0, costUsd: 0.02 });
+    assert.deepEqual(counts.at(-1), { activeCount: 2, stalledCount: 1 });
     t.mock.timers.tick(5000);
     assert.deepEqual(counts.at(-1), { activeCount: 2 });
   },

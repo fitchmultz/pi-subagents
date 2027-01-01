@@ -41,9 +41,6 @@ function indexFile(directories: Map<string, DirectoryInputs>, file: string, runI
 
 /** Watches the files and remote process births that can change completion inventory. */
 export class CompletionWatches {
-  // Adding or closing a Darwin directory handle restarts libuv's shared
-  // FSEvents stream. Keep the owner enrolled while individual runs settle.
-  private readonly recursiveOwner = process.platform === "darwin";
   private readonly watches = new Map<string, DirectoryWatch>();
   private readonly unwatched = new Set<string>();
   private directories = new Map<string, DirectoryInputs>();
@@ -55,6 +52,7 @@ export class CompletionWatches {
   private baseStamp: string | undefined;
   private ids: ReadonlySet<string> = new Set();
   private revalidateAll = true;
+  private ownerMembershipHint = false;
   private readonly membershipHints = new Set<string>();
   private dirtyRunIds = new Set<string>();
   private pending: ReadonlyMap<string, PendingRun> = new Map();
@@ -84,6 +82,9 @@ export class CompletionWatches {
       // A local launch signal can precede or outlive the owner directory hint.
       if (!this.ids.has(runId)) {
         this.membershipHints.add(runId);
+      }
+      if (this.inactive.has(runId)) {
+        this.observerMembershipIds.add(runId);
       }
       // A local actor-exit event names its conversation root, not necessarily
       // the attempt that was admitted when it exited.
@@ -126,7 +127,7 @@ export class CompletionWatches {
 
   private prepareScan(currentBaseStamp: string | undefined, verifyPending: boolean) {
     this.reconcileMembership(currentBaseStamp);
-    this.checkUnwatchedInputs();
+    this.checkUncertainInputs();
     if (verifyPending && !this.revalidateAll) {
       this.addDirty(this.pending.keys());
       this.checkInactiveRuns();
@@ -139,7 +140,7 @@ export class CompletionWatches {
     // A replacement can leave an idle owner watching the old inode with no
     // recovery probe. The stamp detects it without checking sibling watches.
     if (
-      baseChanged &&
+      (baseChanged || this.ownerMembershipHint) &&
       this.watches.has(this.baseDir) &&
       !this.unwatched.has(this.baseDir) &&
       this.ensure(this.baseDir) === "armed"
@@ -148,6 +149,7 @@ export class CompletionWatches {
     }
     if (
       baseChanged ||
+      this.ownerMembershipHint ||
       this.membershipHints.size > 0 ||
       this.revalidateAll ||
       this.unwatched.has(this.baseDir)
@@ -163,17 +165,14 @@ export class CompletionWatches {
     }
   }
 
-  private checkUnwatchedInputs(): void {
-    for (const directory of this.unwatched) {
-      if (directory !== this.baseDir) {
-        this.invalidateDirectory(directory);
-      } else if (this.recursiveOwner) {
-        // Without the owner stream, no descendant will send its own hint.
-        for (const [dir, files] of this.directories) {
-          if (dir === directory || this.coveredByOwner(dir)) {
-            this.checkInputs(files);
-          }
-        }
+  private checkUncertainInputs(): void {
+    const directories = this.ownerMembershipHint
+      ? this.unwatched.union(new Set([this.baseDir]))
+      : this.unwatched;
+    for (const directory of directories) {
+      const inputs = this.directories.get(directory);
+      if (inputs !== undefined) {
+        this.checkInputs(inputs);
       }
     }
   }
@@ -220,6 +219,7 @@ export class CompletionWatches {
     this.inactive = result.inactive;
     this.baseStamp = currentBaseStamp;
     this.revalidateAll = false;
+    this.ownerMembershipHint = false;
     this.membershipHints.clear();
     this.dirtyRunIds = new Set(result.outcome.kind === "partial" ? result.outcome.retryRunIds : []);
     if (result.outcome.kind === "complete") {
@@ -324,15 +324,10 @@ export class CompletionWatches {
     extraFiles: readonly string[] = [],
   ): "poll" | "rescan" | "hints" {
     this.baseDir = base;
+    const previous = this.directories;
     this.indexInputs(base, paths, observerPaths, extraFiles);
-    const wanted = new Set([base]);
-    for (const directory of this.directories.keys()) {
-      if (!this.coveredByOwner(directory)) {
-        wanted.add(directory);
-      }
-    }
     for (const [directory, watch] of this.watches) {
-      if (!wanted.has(directory)) {
+      if (!this.directories.has(directory)) {
         watch.close();
         this.watches.delete(directory);
         this.unwatched.delete(directory);
@@ -340,14 +335,8 @@ export class CompletionWatches {
       }
     }
     let rescan = false;
-    for (const directory of wanted) {
-      if (!this.watches.has(directory) || this.unwatched.has(directory)) {
-        const state = this.ensure(directory);
-        if (state === "armed" || state === "changed") {
-          this.invalidateDirectory(directory);
-          rescan = true;
-        }
-      }
+    for (const [directory, inputs] of this.directories) {
+      rescan = this.refreshWatch(directory, inputs, previous.get(directory)) || rescan;
     }
     if (this.unwatched.size > 0) {
       return "poll";
@@ -355,12 +344,37 @@ export class CompletionWatches {
     return rescan ? "rescan" : "hints";
   }
 
-  private coveredByOwner(directory: string): boolean {
-    return (
-      this.recursiveOwner &&
-      directory.startsWith(`${this.baseDir}${path.sep}`) &&
-      path.normalize(directory) === directory
-    );
+  private refreshWatch(
+    directory: string,
+    inputs: DirectoryInputs,
+    previous: DirectoryInputs | undefined,
+  ): boolean {
+    const retarget =
+      directory !== this.baseDir &&
+      (previous === undefined ||
+        previous.size !== inputs.size ||
+        inputs.keys().some((file) => !previous.has(file)));
+    if (!retarget && this.watches.has(directory) && !this.unwatched.has(directory)) {
+      return false;
+    }
+    const targets = retarget ? new Set(inputs.keys()) : undefined;
+    if (this.ensure(directory, targets) === "armed") {
+      this.invalidateDirectory(directory);
+      return true;
+    }
+    if (!retarget) {
+      return false;
+    }
+    // Rebinding can swallow a hint queued by the old watch. Reconcile added
+    // inputs and changed retained inputs, never the ones that were dropped.
+    let changed = false;
+    for (const [file, ids] of inputs) {
+      if (previous?.has(file) !== true || pathStamp(file) !== this.observed.get(file)) {
+        this.invalidateFile(file, ids);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   private indexInputs(
@@ -387,6 +401,15 @@ export class CompletionWatches {
       indexFile(directories, file);
       observed.set(file, this.observed.get(file) ?? "");
     }
+    if (this.stallChanged !== undefined) {
+      for (const [id, { active }] of this.pending) {
+        if (active !== undefined) {
+          const file = path.join(runDirectory(base, id), stalledMarker);
+          indexFile(directories, file, id);
+          observed.set(file, this.observed.get(file) ?? "");
+        }
+      }
+    }
     this.directories = directories;
     this.observed = observed;
     this.observerFiles = observerFiles;
@@ -400,7 +423,7 @@ export class CompletionWatches {
     const baseChanged = this.recoverMembership();
     for (const directory of this.watches.keys()) {
       const state = this.ensure(directory);
-      if (state === "armed" || (state === "unwatched" && directory !== this.baseDir)) {
+      if (state === "armed") {
         this.invalidateDirectory(directory);
       }
     }
@@ -475,41 +498,29 @@ export class CompletionWatches {
       return this.directoryHint(directory);
     }
     if (directory === this.baseDir) {
-      return this.memberHint(file);
+      this.memberHint(file);
+      this.fileHint(directory, file);
+      return true;
     }
     return this.fileHint(directory, file);
   }
 
-  private ownerHint(file: string | null): boolean {
-    if (file === null || file === "" || file === ".") {
-      return this.directoryHint(this.baseDir);
-    }
-    if (
-      file.includes("\0") ||
-      file.split(path.sep).some((part) => part === "" || part === "." || part === "..")
-    ) {
-      return false;
-    }
-    const changed = path.join(this.baseDir, file);
-    const directory = path.dirname(changed);
-    // A directory can be both an indexed entry and the parent of other inputs.
-    const coarse = this.directories.has(changed) && this.directoryHint(changed);
-    const name = path.basename(changed);
-    const member = directory === this.baseDir && this.memberHint(name);
-    return this.fileHint(directory, name) || coarse || member;
-  }
-
-  private memberHint(id: string): boolean {
+  private memberHint(id: string): void {
     // Named membership hints are also needed on coarse-timestamp filesystems.
     this.membershipHints.add(id);
     if (this.ids.has(id)) {
       this.dirtyRunIds.add(id);
       this.observerMembershipIds.add(id);
     }
-    return true;
   }
 
   private directoryHint(directory: string): boolean {
+    if (directory === this.baseDir) {
+      // A coalesced owner hint can arrive after a local publication's scan.
+      // Reconcile membership against that scan's stamp, not the entire history.
+      this.ownerMembershipHint = true;
+      return true;
+    }
     this.invalidateDirectory(directory);
     // A coarse run-directory event may be its replacement, not just an indexed
     // input changing. Track the named entry even when it no longer has inputs.
@@ -522,17 +533,18 @@ export class CompletionWatches {
   }
 
   private fileHint(directory: string, file: string): boolean {
-    const inputs = this.directories.get(directory);
-    if (inputs === undefined) {
-      return false;
-    }
-    if (file === stalledMarker && path.dirname(directory) === this.baseDir) {
-      this.stallChanged?.(path.basename(directory));
-      return false;
-    }
     const changed = path.join(directory, file);
-    const ids = inputs.get(changed);
+    const ids = this.directories.get(directory)?.get(changed);
     if (ids === undefined) {
+      return false;
+    }
+    if (
+      this.stallChanged !== undefined &&
+      file === stalledMarker &&
+      path.dirname(directory) === this.baseDir
+    ) {
+      this.observed.set(changed, pathStamp(changed));
+      this.stallChanged(path.basename(directory));
       return false;
     }
     this.invalidateFile(changed, ids);
@@ -555,29 +567,23 @@ export class CompletionWatches {
     }
   }
 
-  private ensure(directory: string): WatchState {
+  private ensure(directory: string, targets?: ReadonlySet<string>): WatchState {
     let watch = this.watches.get(directory);
     if (watch === undefined) {
-      const recursive = this.recursiveOwner && directory === this.baseDir;
-      watch = new DirectoryWatch(
-        directory,
-        (file) => (recursive ? this.ownerHint(file) : this.hint(directory, file)),
-        this.wake,
-        {
-          recursive,
-          onError: () => {
-            this.unwatched.add(directory);
-            this.invalidateDirectory(directory);
-            this.wake();
-          },
+      watch = new DirectoryWatch(directory, (file) => this.hint(directory, file), this.wake, {
+        ...(targets === undefined ? {} : { targets }),
+        onError: () => {
+          this.unwatched.add(directory);
+          this.directoryHint(directory);
+          this.wake();
         },
-      );
+      });
       this.watches.set(directory, watch);
     }
     const owner = `watch:${directory}`;
     let state: WatchState;
     try {
-      state = watch.ensure();
+      state = watch.ensure(targets);
       this.reporter.recover(owner);
     } catch (error) {
       watch.close();
@@ -592,13 +598,13 @@ export class CompletionWatches {
     return state;
   }
 
-  close(options?: Parameters<DirectoryWatch["close"]>[0]): void {
+  close(): void {
     this.remoteActors = [];
     this.remoteRuns.clear();
     this.checking = undefined;
     this.observedActors.clear();
     for (const [directory, watch] of this.watches) {
-      watch.close(options);
+      watch.close();
       this.reporter.recover(`watch:${directory}`);
     }
     this.watches.clear();
@@ -614,6 +620,7 @@ export class CompletionWatches {
     this.baseStamp = undefined;
     this.ids = new Set();
     this.revalidateAll = true;
+    this.ownerMembershipHint = false;
     this.membershipHints.clear();
     this.dirtyRunIds.clear();
   }

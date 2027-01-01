@@ -49,7 +49,7 @@ await test("CompletionWatches rescans on changed dir and preserves settled cache
   assert.equal(watches.recover(), true, "recovery probes catch a result before its watch hint");
   watches.close();
 
-  // B2-06: unwatched polling host keeps settled historical runs cached.
+  // A directory can disappear between discovering its inputs and arming the watch.
   const settled = makeCompletedRun(base, owner, "run-settled", { output: "done" });
   const activeDir = runDirectory(base, "run-active");
   write(path.join(activeDir, "launch.json"), {
@@ -58,20 +58,16 @@ await test("CompletionWatches rescans on changed dir and preserves settled cache
     rootId: "run-active",
     owner,
   });
-  const watchMock = t.mock.method(fs, "watch", () => {
-    throw new Error("watch unsupported");
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    watchMock.mock.restore();
-    syncBuiltinESMExports();
-  });
+  const lock = path.join(activeDir, "actor.lock");
+  fs.mkdirSync(lock);
   const settledReceipts = {
     where: "file" as const,
     completions: () => new Map<string, string | undefined>([["run-settled", "e1"]]),
   };
   const first = watches.scan(settledReceipts, base, owner);
   assert.equal(first.outcome.kind, "complete");
+  assert.equal(first.paths.get("run-active")?.has(path.join(lock, "process.json")), true);
+  fs.rmdirSync(lock);
   assert.equal(watches.update(base, first.paths), "poll");
 
   const settledLaunch = path.join(settled.dir, "launch.json");

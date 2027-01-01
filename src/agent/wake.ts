@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import assert from "node:assert/strict";
+import { watchDarwin } from "./darwin-watch.ts";
 import { fileStamp, missing } from "./storage.ts";
 
 /** Identity and change stamp of a path; "" when absent. */
@@ -33,7 +34,7 @@ export class DirectoryWatch {
       }
     | {
         readonly kind: "armed";
-        readonly watcher: fs.FSWatcher;
+        readonly watcher: { close: () => void };
         readonly identity: string;
         readonly armedAt: number;
         backoffMs: number;
@@ -45,30 +46,39 @@ export class DirectoryWatch {
   private readonly relevant: (file: string | null) => boolean;
   private readonly wake: () => void;
   private readonly onError: () => void;
-  private readonly recursive: boolean;
+  private targets: Set<string> | undefined;
   constructor(
     directory: string,
     relevant: (file: string | null) => boolean,
     wake: () => void,
-    { onError = wake, recursive = false }: { onError?: () => void; recursive?: boolean } = {},
+    { onError = wake, targets }: { onError?: () => void; targets?: ReadonlySet<string> } = {},
   ) {
     this.directory = directory;
     this.relevant = relevant;
     this.wake = wake;
     this.onError = onError;
-    this.recursive = recursive;
+    this.targets = targets === undefined ? undefined : new Set(targets);
   }
-  ensure(): WatchState {
+  ensure(targets?: ReadonlySet<string>): WatchState {
     const stat = fs.statSync(this.directory, { bigint: true, throwIfNoEntry: false });
     const identity = stat?.isDirectory() === true ? `${stat.dev}:${stat.ino}` : "";
     const checked = this.checked;
     this.checked = stat === undefined ? "" : `${identity}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const retarget = this.updateTargets(targets);
     if (this.state.kind === "armed" && identity === this.state.identity) {
       if (
         this.state.backoffMs > INITIAL_WATCH_RETRY_MS &&
         performance.now() - this.state.armedAt >= this.state.backoffMs
       ) {
         this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
+      }
+      if (retarget) {
+        // A new target set does not invalidate the identity of the watched directory.
+        const { backoffMs } = this.state;
+        this.close();
+        if (this.arm(identity, backoffMs) === "unwatched") {
+          return "unwatched";
+        }
       }
       return checked === this.checked ? "watching" : "changed";
     }
@@ -90,33 +100,46 @@ export class DirectoryWatch {
     }
     return this.arm(identity, INITIAL_WATCH_RETRY_MS);
   }
+  private updateTargets(targets: ReadonlySet<string> | undefined): boolean {
+    if (
+      process.platform !== "darwin" ||
+      targets === undefined ||
+      (this.targets?.size === targets.size && this.targets.isSupersetOf(targets))
+    ) {
+      return false;
+    }
+    this.targets = new Set(targets);
+    return true;
+  }
   private arm(identity: string, backoffMs: number): WatchState {
     try {
-      const watcher = fs.watch(
-        this.directory,
-        { persistent: false, recursive: this.recursive },
-        (_event, file) => {
-          if (this.state.kind === "armed" && watcher === this.state.watcher) {
-            this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
-            if (this.relevant(file)) {
-              this.wake();
-            }
+      const change = (file: string | null): void => {
+        if (this.state.kind === "armed" && watcher === this.state.watcher) {
+          this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
+          if (this.relevant(file)) {
+            this.wake();
           }
-        },
-      );
-      watcher.on("error", () => {
+        }
+      };
+      const fail = (): void => {
         if (this.state.kind === "armed" && watcher === this.state.watcher) {
           const retryMs = this.state.backoffMs;
-          watcher.close();
           this.state = {
             kind: "polling",
             identity,
             retryAt: performance.now() + retryMs,
             backoffMs: retryMs,
           };
+          watcher.close();
           this.onError();
         }
-      });
+      };
+      const watcher =
+        process.platform === "darwin"
+          ? watchDarwin(this.directory, this.targets, change, fail)
+          : fs
+              .watch(this.directory, { persistent: false }, (_event, file) => change(file))
+              .on("error", fail);
       this.state = { kind: "armed", watcher, identity, armedAt: performance.now(), backoffMs };
       return "armed";
     } catch (error) {
@@ -132,18 +155,11 @@ export class DirectoryWatch {
       return "unwatched";
     }
   }
-  close({ abandon = false }: { readonly abandon?: boolean } = {}): void {
+  close(): void {
     if (this.state.kind === "armed") {
       const { watcher } = this.state;
       this.state = { kind: "unarmed" };
-      if (abandon && process.platform === "darwin") {
-        // FSEventStreamStop can block the main thread during process exit.
-        watcher.removeAllListeners();
-        watcher.on("error", () => undefined);
-        watcher.unref();
-      } else {
-        watcher.close();
-      }
+      watcher.close();
     }
   }
 }

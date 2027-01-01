@@ -18,7 +18,6 @@ import {
   runDirectory,
   savedEntries,
   savedLaunch,
-  withRuntime,
   write,
   writeLiveSnapshot,
 } from "./storage.ts";
@@ -790,7 +789,7 @@ export class ParkedChildren {
       if (!current || !launch) {
         throw new Error("No active agent runtime owns this parked child.");
       }
-      await wakeActor(current.base, withRuntime(launch), cancelled);
+      await wakeActor(current.base, launch, cancelled);
       await awaitWake(current.base, launch, cancelled, registered === undefined);
       return { kind: "settled", result: { status: "requested" } };
     } catch (error) {
