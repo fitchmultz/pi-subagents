@@ -16,8 +16,14 @@ import {
   startRecoveryProvider,
   unauthorizedMessage,
 } from "../fixtures/agent-runner-recovery-provider.ts";
-import { startRunnerChild, waitForResult, type RunnerChild } from "../support/agent-runner.ts";
-import { record, text, textAt } from "../support/assertions.ts";
+import {
+  assertRunnerProviderPrompts,
+  runnerPromptText,
+  startRunnerChild,
+  waitForResult,
+  type RunnerChild,
+} from "../support/agent-runner.ts";
+import { record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { ObservationViewer } from "../support/observation-viewer.ts";
 
@@ -227,8 +233,9 @@ for (const scenario of [
       .flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
     const prompts = messages.filter((message) => message.role === "user");
     assert.deepEqual(
-      prompts.map(({ content }) => (typeof content === "string" ? content : textAt(content))),
+      prompts.map(runnerPromptText),
       guidance === undefined ? [brief] : [brief, guidance],
+      "journal keeps the original prompt text",
     );
     const toolResults = messages.filter((message) => message.role === "toolResult");
     assert.deepEqual(
@@ -237,11 +244,11 @@ for (const scenario of [
     );
     for (const [index, request] of provider.requests.entries()) {
       assert.equal(request.sessionId, launch.sessionId);
-      assert.deepEqual(
-        request.messages
-          .filter((message) => message["role"] === "user")
-          .map(({ content }) => (typeof content === "string" ? content : textAt(content))),
+      await assertRunnerProviderPrompts(
+        launch,
+        request.messages,
         request.reply === "complete" && guidance !== undefined ? [brief, guidance] : [brief],
+        `provider request ${index + 1} (${request.reply}) preserves the prompt and sender`,
       );
       const tools = request.messages.filter((message) => message["role"] === "tool");
       assert.deepEqual(

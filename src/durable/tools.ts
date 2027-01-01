@@ -1,4 +1,6 @@
 import { syncReplayedContinue } from "./host-sync.ts";
+import type { MessageOrigin } from "../shared/message-origin.ts";
+import { inputEntry } from "./reporter.ts";
 import {
   appendNestedSend,
   localSendRequestId,
@@ -208,7 +210,7 @@ async function routeChild(
   request: RouteRequest,
   route?: Awaited<ReturnType<typeof childRoute>>,
 ): Promise<ToolExecutionResult | SyncedResult | undefined> {
-  const { taskId, content, args, recipientName, sibling } = request;
+  const { taskId, content, origin, args, recipientName, sibling } = request;
   const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, request);
@@ -226,6 +228,7 @@ async function routeChild(
   const message = {
     operationId: taskId,
     content,
+    origin,
     keep: args === undefined,
     ...(sibling === undefined ? {} : { sibling }),
   };
@@ -286,10 +289,12 @@ async function resume(
   if (args.prompt === undefined) {
     throw new Error("Continue requires a prompt");
   }
+  const origin: MessageOrigin = { kind: "parent", name: String(api.conversationId) };
   const routed = await routeChild(engine, tx, group, run, {
     taskId,
     at: api.now(),
     content: args.prompt,
+    origin,
     args,
   });
   if (routed !== undefined) {
@@ -299,6 +304,7 @@ async function resume(
   const submissionId = await child.admit(tx, {
     type: "input",
     content: args.prompt,
+    entry: inputEntry(origin),
     requestId: `${NAME}:steer:${taskId}`,
     whenBusy: "steer",
     whenIdle: "reject",
@@ -800,6 +806,10 @@ async function intercom(
             throw new Error("Send requires a message");
           }
           const content = `Intercom from ${api.conversationId}: ${args.message}`;
+          const origin: MessageOrigin = {
+            kind: member === undefined && target.latestRunId !== undefined ? "parent" : "agent",
+            name: member?.name ?? String(api.conversationId),
+          };
           if (target.latestRunId !== undefined) {
             const run = requireRun(group, target.latestRunId);
             const provenance =
@@ -815,6 +825,7 @@ async function intercom(
                 taskId: api.taskId,
                 at: api.now(),
                 content,
+                origin,
                 fromChild: member !== undefined,
                 recipientName,
                 ...provenance,
@@ -828,6 +839,7 @@ async function intercom(
             const submissionId = await recipient.admit(tx, {
               type: "input",
               content,
+              entry: inputEntry(origin),
               whenBusy: "steer",
               whenIdle: "reject",
               onAbort: "keep",
@@ -845,6 +857,7 @@ async function intercom(
           const submissionId = await recipient.admit(tx, {
             type: "input",
             content,
+            entry: inputEntry(origin),
             whenBusy: "steer",
             onAbort: "keep",
             requestId: localSendRequestId(api.taskId),

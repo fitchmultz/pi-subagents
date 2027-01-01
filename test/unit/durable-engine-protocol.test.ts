@@ -296,10 +296,18 @@ nodeTest("input adapter separates drawn reports from protocol text", async () =>
   const child = numberValue(first["conversationId"]);
   const reporter = numberValue(first["reporterId"]);
   await h.step(reporter);
+  const [initial] = h.admissions;
+  assert.ok(initial);
+  assert.deepEqual(initial.draft.entry, {
+    kind: "pi.user",
+    origin: { kind: "parent", name: "1" },
+  });
   h.settle(numberValue(h.admissions[0]?.id), "**Done**");
   await h.step(reporter);
   const report = h.admissions.at(-1)?.draft;
-  assert.deepEqual(report?.entry?.data, {
+  assert.ok(report);
+  assert.deepEqual(report.entry?.origin, { kind: "agent", name: "Editor" });
+  assert.deepEqual(report.entry.data, {
     kind: "report",
     label: "Editor",
     conversation: String(child),

@@ -316,6 +316,7 @@ nodeTest("formatExternalAgentNotice explains how to inspect or continue a comple
     owner: "agy-conv-1",
     message: {
       customType: "agent-completion",
+      origin: { kind: "agent", name: "test" },
       content: "Child finished auditing auth routes.",
       display: true,
       details: { id: "run-12345678-aaaa", result: { status: "completed" } },

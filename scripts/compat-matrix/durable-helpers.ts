@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isRecord } from "../../src/shared/unknown.ts";
+import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 import {
   assertArray,
   assertConstructor,
   assertFunction,
   assertRecord,
+  assertSame,
   callAsyncMethod,
   callMethod,
   type CellId,
@@ -96,6 +97,40 @@ export function latestUserText(requestContext: Record<string, unknown>): string 
   const users = userMessages(requestContext);
   const last = users.at(-1);
   return last === undefined ? "" : messageText(last);
+}
+
+export function actorInputText(
+  host: DurableHost,
+  text: string,
+  kind: "parent" | "agent" | "extension",
+  name?: string | number,
+): string {
+  // Faux responds to the provider projection, while the journal keeps the unframed body.
+  const sender = name === undefined ? kind : `${kind}:${name}`;
+  return isCallable(host.piAi["projectUserMessage"]) ? `[${sender}] ${text} [/${kind}]` : text;
+}
+
+export function assertStoredActorInput(
+  host: DurableHost,
+  message: unknown,
+  text: string,
+  kind: "parent" | "agent",
+  name: string | number,
+): void {
+  assertSame(messageText(message), text);
+  if (isCallable(host.piAi["projectUserMessage"])) {
+    assert.deepEqual(getProp(message, "origin"), { kind, name: String(name) });
+  }
+}
+
+export function storedUserMessage(entry: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(entry) || entry["kind"] !== "pi.user" || !isUnknownArray(entry["model"])) {
+    return undefined;
+  }
+  return entry["model"].find(
+    (message): message is Record<string, unknown> =>
+      isRecord(message) && message["role"] === "user",
+  );
 }
 
 export function lastNonSystemMessage(
