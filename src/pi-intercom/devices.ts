@@ -127,6 +127,7 @@ export function publishDeviceLeads(
   readonly closed: Promise<void>;
   readonly update: (frames: readonly string[]) => void;
   readonly withdraw: (frame: string) => void;
+  readonly handoff: (until: number, frames: readonly string[]) => void;
   readonly probe: () => void;
   readonly stop: () => void;
 } {
@@ -142,6 +143,8 @@ export function publishDeviceLeads(
   let pending: readonly string[] | undefined;
   let sent: readonly string[] = [];
   let withdrawing = false;
+  let supportsHandoff = false;
+  let closingForHandoff = false;
   function stop() {
     pending = undefined;
     clearTimeout(deadline);
@@ -185,6 +188,9 @@ export function publishDeviceLeads(
   ssh.stdout.on(
     "data",
     createMessageReader((message) => {
+      if (closingForHandoff) {
+        return;
+      }
       if (isRecord(message) && message["type"] === "ping") {
         lastHeardAt = Date.now();
         writeFrame(
@@ -198,6 +204,7 @@ export function publishDeviceLeads(
         return;
       }
       lastHeardAt = Date.now();
+      supportsHandoff ||= message["leadHandoff"] === 1;
       clearTimeout(deadline);
       deadline = undefined;
       publishDeadlineAt = undefined;
@@ -249,6 +256,37 @@ export function publishDeviceLeads(
       }
       pending = [frame];
       flush();
+    },
+    handoff(until, frames): void {
+      const remaining = until - Date.now();
+      if (
+        !supportsHandoff ||
+        withdrawing ||
+        !ssh.stdin.writable ||
+        remaining <= 0 ||
+        frames.length !== sent.length ||
+        !frames.every((frame, index) => frame === sent[index])
+      ) {
+        stop();
+        return;
+      }
+      // Flush a terminal notice and let the existing SSH channel reach EOF. No
+      // acknowledgement is needed for the successor to start serving.
+      closingForHandoff = true;
+      pending = undefined;
+      clearTimeout(deadline);
+      deadline = setTimeout(stop, Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining)).unref();
+      writeFrame(
+        ssh.stdin,
+        JSON.stringify({
+          type: "publish-leads",
+          version: 1,
+          origin,
+          pong: true,
+          handoffMs: remaining,
+        }),
+      );
+      ssh.stdin.end();
     },
     stop,
     probe,

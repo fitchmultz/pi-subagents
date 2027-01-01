@@ -223,7 +223,7 @@ nodeTest("device lead snapshots discard ending publishers before ping or acknowl
   });
   devices.receive(socket, publish);
   assert.equal(devices.matches(reader)[0]?.id, "remote@away");
-  assert.deepEqual(frames, [{ type: "published" }]);
+  assert.deepEqual(frames, [{ type: "published", leadHandoff: 1 }]);
   const invalid = transport(t);
   devices.receive(invalid.socket, { ...publish, row: { id: "incomplete" } });
   assert.equal(invalid.socket.destroyed, true);
@@ -234,7 +234,7 @@ nodeTest("device lead snapshots discard ending publishers before ping or acknowl
   assert.deepEqual(devices.matches(reader), []);
   devices.receive(socket, { ...publish, ping: true });
   devices.receive(socket, publish);
-  assert.deepEqual(frames, [{ type: "published" }]);
+  assert.deepEqual(frames, [{ type: "published", leadHandoff: 1 }]);
 });
 
 nodeTest("non-stream lists and empty stream trailers obey the frame limit", () => {

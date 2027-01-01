@@ -544,7 +544,14 @@ class IntercomBroker {
       writeMessage(control.socket, { type: "upgrade_published" });
     } else if (type === "publication_ack" && control.phase === "published") {
       writeMessage(control.socket, { type: "upgrade_finished" });
-      this.shutdown(true);
+      try {
+        const transition = readBrokerTransition();
+        if (transition?.pid === control.pid) {
+          this.deviceLeads.handoff(transition.until);
+        }
+      } finally {
+        this.shutdown(true);
+      }
     } else {
       throw new Error("Unexpected broker upgrade phase");
     }
