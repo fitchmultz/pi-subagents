@@ -135,9 +135,11 @@ asked to work independently.
 
 The local broker sends a full roster on the first read and only changed local
 rows on subsequent reads. Active sibling and project lead readers get at most
-one change notification until they read again. Reconnecting, missing more
-changes than the broker retains, or talking to an older broker triggers a full
-read. This does not schedule a turn or change what the next prompt sees.
+one notification until they successfully read that roster again. The next read
+returns the latest state. A device's publication acknowledgement does not count
+as a reader's project lead read. Reconnecting, missing more changes than the
+broker retains, or talking to an older broker triggers a full read. This does
+not schedule a turn or change what the next prompt sees.
 
 ### Active project leads
 
