@@ -383,7 +383,7 @@ nodeTest(
         assert.equal(copy("de", "result", "", "skipped"), "Übersprungen");
         const history = { ...call, status: "done", subject: receipt.subject() };
         assert.equal(headline("en", history), "1 of 2 checked · 1 skipped");
-        assert.equal(headline("de", history), "1 von 2 geprüft · 1 übersprungen");
+        assert.equal(headline("de", history), "1 geprüft · 1 übersprungen");
         const summary = callMethod(intercom, "describe", history);
         assert.ok(isRecord(summary));
         assert.deepEqual(callMethod(intercom, "description", history), summary["verb"]);

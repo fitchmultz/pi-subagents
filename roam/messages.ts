@@ -187,7 +187,7 @@ export const messages = subagentsPlugin.messages({
     replyReadProgress: (completed, total) =>
       `${formatNumber(completed)} von ${formatNumber(total)} Antwortabfragen abgeschlossen`,
     batchLastSkipped: (total, skipped) =>
-      `${formatNumber(total - skipped)} von ${formatNumber(total)} geprüft · ${formatNumber(skipped)} übersprungen`,
+      `${formatNumber(total - skipped)} geprüft · ${formatNumber(skipped)} übersprungen`,
     replyFrom: (name) => `Antwort von ${name}`,
     truncation: (offset, total) =>
       `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,
