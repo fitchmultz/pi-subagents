@@ -9,6 +9,22 @@ on:
         required: false
         type: string
         default: ""
+      mac_worker:
+        description: Run only the dispatched macOS suite
+        type: boolean
+        default: false
+      mac_sha:
+        description: Commit to qualify on the macOS worker
+        type: string
+      mac_profile:
+        description: Shared macOS runner profile
+        type: string
+      mac_suite:
+        description: Exact fork and editor to qualify
+        type: string
+      mac_event:
+        description: Event that requested the macOS suite
+        type: string
   workflow_call:
     inputs:
       editor-ref:
@@ -47,19 +63,34 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ${{ inputs.mac_worker && format('ci-mac-worker-{0}-{1}-{2}', inputs.mac_sha, inputs.mac_profile, inputs.mac_suite)
+      || format('ci-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !inputs.mac_worker }}
 
 env:
   CI: "true"
   npm_config_cache: ${{ github.workspace }}/.npm-cache
 
 jobs:
+  macos-worker:
+    if: inputs.mac_worker
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}
+
   static:
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     outputs:
       tree: ${{ steps.source.outputs.tree }}
       lanes: ${{ steps.source.outputs.lanes }}
+      linux-lanes: ${{ steps.source.outputs.linux-lanes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,8 +103,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           tree=$(git rev-parse 'HEAD^{tree}')
-          echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          echo 'lanes=[{"os":"ubuntu-latest","host":"official","node":"26"},{"os":"ubuntu-latest","host":"fork","node":"26"},{"os":"macos-latest","host":"fork","node":"26"}]' >> "$GITHUB_OUTPUT"
+          lanes='[{"os":"ubuntu-latest","host":"official","node":"26"},{"os":"ubuntu-latest","host":"fork","node":"26"},{"os":"macos-latest","host":"fork","node":"26"}]'
+          linux_lanes=$(jq -c 'map(select(.os == "ubuntu-latest"))' <<< "$lanes")
+          printf 'tree=%s\nlanes=%s\nlinux-lanes=%s\n' "$tree" "$lanes" "$linux_lanes" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ">=26.13.1 <27"
@@ -91,13 +123,15 @@ jobs:
           if-no-files-found: error
 
   resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@a89de505d7fa7fb1af1f5ed046cdda6ddd238180
+    if: ${{ !inputs.mac_worker }}
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
   editor:
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     outputs:
       ref: ${{ steps.source.outputs.commit }}
@@ -127,9 +161,8 @@ jobs:
           if-no-files-found: error
 
   fork:
-    if: inputs.fork-artifact == ''
+    if: ${{ !inputs.mac_worker && inputs.fork-artifact == '' }}
     needs: resolve
-    # Pi ships the Darwin and Linux prebuilds together. Each lane installs its own optional dependencies.
     runs-on: ubuntu-latest
     env:
       PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
@@ -161,7 +194,7 @@ jobs:
           set -euo pipefail
           PM="$(node -p 'require("./automation/package.json").packageManager')"
           [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --ignore-scripts --package="$PM" -- npm install --global --ignore-scripts "$PM"
-      - name: Build the resolved fork once for all lanes
+      - name: Build the resolved fork once for Linux
         if: steps.fork-package-cache.outputs.cache-hit != 'true'
         working-directory: fork
         run: |
@@ -180,12 +213,12 @@ jobs:
   qualification:
     needs: [static, resolve, editor, fork]
     if: >-
-      !cancelled() && needs.static.result == 'success' && needs.resolve.result == 'success' &&
-      needs.editor.result == 'success' && (needs.fork.result == 'success' || inputs.fork-artifact != '')
+      ${{ !inputs.mac_worker && !cancelled() && needs.static.result == 'success' && needs.resolve.result == 'success' &&
+      needs.editor.result == 'success' && (needs.fork.result == 'success' || inputs.fork-artifact != '') }}
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(needs.static.outputs.lanes) }}
+        lane: ${{ fromJSON(needs.static.outputs.linux-lanes) }}
         partition: [smoke, "1/3", "2/3", "3/3"]
     name: ${{ matrix.lane.os }} / ${{ matrix.lane.host }} / ${{ matrix.partition }}
     runs-on: ${{ matrix.lane.os }}
@@ -193,8 +226,6 @@ jobs:
     env:
       PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
       PI_EDITOR_RECEIPT_TEST_ROOT: ${{ github.workspace }}/editor
-      FD_VERSION: "10.5.2"
-      RG_VERSION: "16.0.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,21 +243,14 @@ jobs:
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        id: node
         with:
           node-version: ">=26.13.1 <27"
           check-latest: true
           package-manager-cache: false
-          cache: ${{ runner.os == 'macOS' && 'npm' || '' }}
-          cache-dependency-path: |
-            extension/package-lock.json
-            automation/package.json
       - name: Configure backup DNS resolvers
-        if: runner.os == 'Linux'
         shell: bash
         run: bash automation/scripts/setup-linux-dns.sh
       - name: Install native test prerequisites (Linux)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -234,40 +258,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y fd-find ripgrep libcap2-bin lsof
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Use the reviewed automation npm
-        if: runner.os == 'Linux'
         run: *reviewed-npm
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: runner.os == 'macOS'
-        id: mac-tools
-        with:
-          path: ${{ runner.temp }}/mac-tools
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-fd-${{ env.FD_VERSION }}-rg-${{ env.RG_VERSION }}-${{ hashFiles('automation/package.json') }}
-      - name: Install pinned macOS test tools
-        if: runner.os == 'macOS' && steps.mac-tools.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          prefix="$RUNNER_TEMP/mac-tools"
-          PM="$(node -p 'require("./automation/package.json").packageManager')"
-          npm install --global --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$PM"
-          install_tool() {
-            local url=$1 digest=$2 binary=$3 archive="$RUNNER_TEMP/$3.tar.gz"
-            curl -fsSL --retry 3 "$url.tar.gz" -o "$archive"
-            printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
-            tar -xzf "$archive" -C "$prefix/bin" --strip-components=1 "${url##*/}/$binary"
-          }
-          install_tool "https://github.com/sharkdp/fd/releases/download/v$FD_VERSION/fd-v$FD_VERSION-aarch64-apple-darwin" \
-            81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162 fd
-          install_tool "https://github.com/BurntSushi/ripgrep/releases/download/$RG_VERSION/ripgrep-$RG_VERSION-aarch64-apple-darwin" \
-            5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1 rg
-      - name: Activate cached macOS tools
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The isolated host prepends Node's bin directory to PATH.
-          ln -sf "$RUNNER_TEMP/mac-tools/bin/"{npm,npx} "$(dirname "$(command -v node)")/"
-          echo "$RUNNER_TEMP/mac-tools/bin" >> "$GITHUB_PATH"
       - if: matrix.partition != 'smoke'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -327,9 +318,25 @@ jobs:
           if [ "$PARTITION" != smoke ]; then args=(--phase tests --shard "$PARTITION"); fi
           node extension/.github/scripts/ci-host.mjs "$HOST" "$target" automation extension "${args[@]}"
 
+  macos:
+    # The tokenless worker tests the caller commit and builds its own artifacts, even for release checks.
+    needs: [resolve, editor]
+    if: ${{ !inputs.mac_worker && (inputs.source-ref == '' || inputs.source-ref == github.sha) }}
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
+    with:
+      profile: macos-26
+      suite: macos-fork.${{ needs.resolve.outputs.fork-ref }}.${{ needs.editor.outputs.ref }}
+      workflow: pi-compatibility.yml
+      mode: hosted-first
+      timeout-minutes: 95
+
   compatibility:
-    needs: [static, resolve, editor, fork, qualification]
-    if: ${{ !cancelled() }}
+    needs: [static, resolve, editor, fork, qualification, macos]
+    if: ${{ !inputs.mac_worker && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Require every selected host gate
@@ -340,6 +347,7 @@ jobs:
           set -euo pipefail
           jq -e '.static.result == "success" and .resolve.result == "success" and
             .editor.result == "success" and .qualification.result == "success" and
+            .macos.result == "success" and (.macos.outputs.route // "") != "" and
             (if env.FORK_ARTIFACT == "" then .fork.result == "success" else .fork.result == "skipped" end)' <<< "$RESULTS"
       - name: Record the tested tree and host inputs
         env:
