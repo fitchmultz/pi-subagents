@@ -9,6 +9,13 @@ function userText(message: AgentMessage | undefined): string | undefined {
   return message?.role === "user" ? contentText(message.content, "") : undefined;
 }
 
+function isSiblingCue(text: string): boolean {
+  const inner = projectsSenders
+    ? text.match(/^\[extension:pi-subagents\] ([\s\S]*) \[\/extension\]$/u)?.[1]
+    : text;
+  return inner !== undefined && inner.startsWith("Intercom: ");
+}
+
 export default function fixture(pi: ExtensionAPI): void {
   const parent = process.env["PI_INTERCOM_PARENT_SESSION_ID"];
   const core = createFauxCore({
@@ -21,7 +28,9 @@ export default function fixture(pi: ExtensionAPI): void {
         const parentPrompt = (prompt: string): string =>
           projectsSenders ? `[parent:${parent}] ${prompt} [/parent]` : prompt;
         const assignment =
-          userText(context.messages.findLast((message) => message.role === "user")) ?? "";
+          context.messages
+            .map(userText)
+            .findLast((text) => text !== undefined && !isSiblingCue(text)) ?? "";
         switch (assignment) {
           case parentPrompt("FIRST_ASSIGNMENT"):
             return fauxAssistantMessage("FIRST_ATTEMPT_REPORT", {
