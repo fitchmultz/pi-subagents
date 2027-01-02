@@ -1,6 +1,10 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { intercomFirstMatchHelp, intercomFirstReplyHelp } from "../agent/tool-help.ts";
+import {
+  intercomFirstMatchHelp,
+  intercomFirstReplyHelp,
+  intercomMessageHelp,
+} from "../agent/tool-help.ts";
 import { LAST_MESSAGE_PAGE_LIMIT } from "./types.ts";
 
 export const intercomSchema = Type.Object(
@@ -26,9 +30,7 @@ export const intercomSchema = Type.Object(
     exact: Type.Optional(
       Type.Literal(true, { description: "send/last: match only case-sensitive full peer IDs" }),
     ),
-    message: Type.Optional(
-      Type.String({ description: "send text, or claim note (≤256 chars; empty clears)" }),
-    ),
+    message: Type.Optional(Type.String({ description: intercomMessageHelp })),
     attachments: Type.Optional(
       Type.Array(
         Type.Object(
