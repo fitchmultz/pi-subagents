@@ -1,4 +1,6 @@
 // Shared by Pi and the MCP adapters without loading either host's runtime.
+import { MAX_WORKING_ON_LENGTH } from "../shared/intercom-text.ts";
+
 export { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 
 export const intercomFirstMatchHelp =
@@ -7,8 +9,7 @@ export const intercomFirstMatchHelp =
 export const intercomFirstReplyHelp =
   'With action:"last" and a target array, return on the first page with reply text and mark unfinished reads as skipped. Omit or set false to read every target.';
 
-export const intercomMessageHelp =
-  "send text, or claim ownership note (e.g. repo, PR or branch; ≤256 UTF-16 code units; empty clears)";
+export const intercomMessageHelp = `send text, or claim ownership note (e.g. repo, PR or branch; ≤${MAX_WORKING_ON_LENGTH} UTF-16 code units; empty clears)`;
 
 export const intercomToolHelp =
   'Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. `scope: "project"` also works across devices using the Git origin. ' +

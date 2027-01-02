@@ -120,8 +120,7 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     ),
     workingOn: opt(
       str({
-        description:
-          "Short ownership note for claim (e.g. repo, PR or branch; ≤256 UTF-16 code units; empty clears).",
+        description: `Short ownership note for claim (e.g. repo, PR or branch; ≤${MAX_WORKING_ON_LENGTH} UTF-16 code units; empty clears).`,
       }),
     ),
     offset: opt(int({ minimum: 0, description: "last: UTF-16 code unit offset (default 0)." })),
