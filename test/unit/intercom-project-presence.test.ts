@@ -21,7 +21,7 @@ import type { HarnessKind } from "../../src/pi-intercom/harness/types.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import type { ToolResultLike } from "../../src/pi-intercom/runtime-types.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
-import { record, records, text, textAt } from "../support/assertions.ts";
+import { numberValue, record, records, text, textAt } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import {
   currentGitPath,
@@ -228,7 +228,11 @@ function bridgePeer(t: TestContext, cwd: string): BridgeSession {
   return bridge;
 }
 
-async function bridgeRow(bridge: BridgeSession, signal = new AbortController().signal) {
+async function bridgeRow(
+  bridge: BridgeSession,
+  signal = new AbortController().signal,
+  sessionId = bridgeId,
+) {
   const result = await bridge.execute(
     { route: "GET /v1/list" },
     {
@@ -238,7 +242,7 @@ async function bridgeRow(bridge: BridgeSession, signal = new AbortController().s
       onEmptyInboxTimeout: () => undefined,
     },
   );
-  const row = records(result["sessions"]).find((entry) => entry["id"] === bridgeId);
+  const row = records(result["sessions"]).find((entry) => entry["id"] === sessionId);
   assert.ok(row);
   return row;
 }
@@ -262,6 +266,45 @@ nodeTest(
       (await watcher.listSessions()).find(({ id }) => id === bridgeId)?.repoKey,
       projectKey("beta"),
     );
+  },
+);
+
+nodeTest(
+  "the bridge list exposes a connected peer's live workingOn claim, updates, and clears",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const peer = await observer(t, "alpha");
+    const peerId = text(peer.sessionId);
+    const bridge = bridgePeer(t, makeGitTempDir(t, "ic-bridge-"));
+    const peerRow = () => bridgeRow(bridge, undefined, peerId);
+
+    const initial = await peerRow();
+    assert.equal("workingOn" in initial, false);
+    assert.equal("workingOnUpdatedAt" in initial, false);
+
+    const firstAt = 1_700_000_001_000;
+    peer.updatePresence({
+      workingOn: "pi-subagents feat/claim-visibility",
+      workingOnUpdatedAt: firstAt,
+    });
+    await peer.listSessions();
+    const claimed = await peerRow();
+    assert.equal(claimed["workingOn"], "pi-subagents feat/claim-visibility");
+    assert.equal(claimed["workingOnUpdatedAt"], firstAt);
+
+    peer.updatePresence({ workingOn: "pi-subagents PR #512" });
+    await peer.listSessions();
+    const updated = await peerRow();
+    assert.equal(updated["workingOn"], "pi-subagents PR #512");
+    const updatedAt = numberValue(updated["workingOnUpdatedAt"]);
+    assert.ok(Number.isFinite(updatedAt) && updatedAt > firstAt);
+
+    peer.updatePresence({ workingOn: null });
+    await peer.listSessions();
+    const cleared = await peerRow();
+    assert.equal("workingOn" in cleared, false);
+    assert.equal("workingOnUpdatedAt" in cleared, false);
   },
 );
 

@@ -16,6 +16,7 @@ import {
   INSPECT_MAX_BYTES,
   intercomFirstMatchHelp,
   intercomFirstReplyHelp,
+  intercomMessageHelp,
   intercomToolHelp,
 } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -55,7 +56,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
     }),
   ),
   exact: opt(bool({ description: "send/last: match only case-sensitive full peer IDs" })),
-  message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
+  message: opt(str({ description: intercomMessageHelp })),
   attachments: opt(
     arr(
       obj({

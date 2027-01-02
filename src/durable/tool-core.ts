@@ -115,10 +115,14 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     message: opt(
       str({
         description:
-          "Message text for send; claim text when workingOn is omitted. Empty clears a claim.",
+          "Message text for send; claim ownership note when workingOn is omitted (e.g. repo, PR or branch; empty clears).",
       }),
     ),
-    workingOn: opt(str({ description: "Claim text to set; empty clears the current claim." })),
+    workingOn: opt(
+      str({
+        description: `Short ownership note for claim (e.g. repo, PR or branch; ≤${MAX_WORKING_ON_LENGTH} UTF-16 code units; empty clears).`,
+      }),
+    ),
     offset: opt(int({ minimum: 0, description: "last: UTF-16 code unit offset (default 0)." })),
     limit: opt(
       int({
